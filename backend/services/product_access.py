@@ -5,6 +5,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass
+from hashlib import sha256
 
 from sqlalchemy import select
 from sqlalchemy.orm import aliased
@@ -126,13 +127,19 @@ def preview_edition(
 
 _STEP_NUMBER = r"(?:[一二三四五六七八九十两]|[1-9][0-9]?)"
 _FOLLOW_UP_ENDING = r"(?:呢|是什么|(?:应?该)?怎么(?:办|做|操作|处理|解决))?"
+_ADVANCE = r"(?:然后|接下来|下[一1]?步)"
+_COMPLETED = r"(?:完成|做完)了?"
 _FAILURE = r"(?:不行|没用|没有用|没解决|未解决|失败|报错)"
 _FOLLOW_UP = re.compile(
     r"(?:(?:那|请问)\s*)?"
     rf"(?:(?P<retry>(?:(?:还是|仍然|依然|仍|依旧)\s*{_FAILURE}"
     rf"(?:\s*[:：]?\s*[a-z]*\d[\w.-]{{0,23}})?|{_FAILURE}))"
     rf"|第\s*(?P<ordinal>{_STEP_NUMBER})\s*步{_FOLLOW_UP_ENDING}"
-    rf"|(?:然后|接下来|下[一1]?步|上[一1]?步|这[一1]?步){_FOLLOW_UP_ENDING})"
+    rf"|(?:我\s*)?(?:(?:已(?:经)?|刚)\s*)?"
+    rf"(?:{_COMPLETED}\s*第\s*(?P<completed_before>{_STEP_NUMBER})\s*步"
+    rf"|第\s*(?P<completed_after>{_STEP_NUMBER})\s*步\s*(?:已(?:经)?\s*)?{_COMPLETED})"
+    rf"(?:\s*[,。]?\s*{_ADVANCE}{_FOLLOW_UP_ENDING})?"
+    rf"|(?P<relative>{_ADVANCE}|上[一1]?步|这[一1]?步){_FOLLOW_UP_ENDING})"
 )
 _STEP_LINE = re.compile(
     rf"^[ \t]*(?:#{{1,6}}[ \t]+)?"
@@ -154,22 +161,32 @@ def _match_follow_up(question: str) -> re.Match[str] | None:
     return _FOLLOW_UP.fullmatch(normalized)
 
 
-def _source_ids(raw: str | None) -> list[str]:
+def _history_sources(raw: str | None) -> list[dict]:
     try:
         sources = json.loads(raw or "[]")
     except ValueError:
         return []
     if not isinstance(sources, list):
         return []
-    return [source["id"] for source in sources
+    return [source for source in sources
             if isinstance(source, dict) and isinstance(source.get("id"), str) and source["id"]]
+
+
+@dataclass
+class FollowUpContext:
+    question: str
+    primary_source: str
+    seen: set[str]
+    code: re.Pattern[str] | None
+    step: int | None
+    procedure_id: str
 
 
 def _follow_up_context(
     db, user_id: str, conversation_id: str, edition_id: str,
-) -> tuple[str, str, set[str], re.Pattern[str] | None]:
+) -> FollowUpContext | None:
     if not conversation_id:
-        return "", "", set(), None
+        return None
     question = aliased(Message)
     turns = db.execute(
         select(AnswerContext.edition_id, AnswerContext.sources, question.content)
@@ -179,31 +196,79 @@ def _follow_up_context(
         .outerjoin(question, (question.id == AnswerContext.question_message_id)
                    & (question.conversation_id == Message.conversation_id) & (question.role == "user"))
         .where(Conversation.id == conversation_id, Conversation.user_id == user_id, Message.role == "assistant")
-        .order_by(Message.at.desc(), Message.id.desc()).limit(8)
+        .order_by(Message.at.desc(), Message.id.desc()).limit(32)
     )
     seen: set[str] = set()
     primary_source = ""
     code = None
+    previous_step = None
+    procedure_id = ""
+    retry_since_step = False
     for prior_edition, sources, content in turns:
         if prior_edition != edition_id or not content or not content.strip():
             break
-        ids = _source_ids(sources)
-        if ids and not primary_source:
-            primary_source = ids[0]
-        if ids and code is None:
+        references = _history_sources(sources)
+        prior = _match_follow_up(content)
+        if not primary_source and prior and prior["retry"]:
+            retry_since_step = True
+        if references and not primary_source:
+            primary_source = references[0]["id"]
+            saved_procedure = references[0].get("procedure_id")
+            if isinstance(saved_procedure, str):
+                procedure_id = saved_procedure
+            if prior and not retry_since_step:
+                recorded = references[0].get("step_number")
+                if type(recorded) is int and 1 <= recorded <= 99:
+                    previous_step = recorded
+                elif prior["ordinal"]:  # Older saved answers did not include the step in their citation.
+                    previous_step = _step_number(prior["ordinal"])
+        if references and code is None:
             code = _error_code(content)
-        seen.update(ids)
-        if _match_follow_up(content):
+        seen.update(source["id"] for source in references)
+        if prior:
             continue
         # 最近的独立问题即使没有命中，也已开启新的排查主题。
-        if ids:
-            return content.strip()[:600], primary_source, seen, code
+        if references:
+            return FollowUpContext(content.strip()[:600], primary_source, seen, code, previous_step, procedure_id)
         break
-    return "", "", set(), None
+    return None
 
 
 def _step_number(value: str) -> int:
     return int(value) if value.isascii() else _CHINESE_STEPS[value]
+
+
+def _numbered_line(line: str) -> int | None:
+    match = _STEP_LINE.match(unicodedata.normalize("NFKC", line))
+    return _step_number(next(value for value in match.groups() if value)) if match else None
+
+
+def _primary_steps(lines: list[str]) -> dict[int, int]:
+    numbered = {
+        index: ordinal for index, line in enumerate(lines)
+        if (ordinal := _numbered_line(line)) is not None
+    }
+    if not numbered:
+        return {}
+    indents = {index: len(lines[index]) - len(lines[index].lstrip()) for index in numbered}
+    primary_indent = min(indents.values())
+    return {index: ordinal for index, ordinal in numbered.items() if indents[index] == primary_indent}
+
+
+def _requested_step(follow_up: re.Match[str], previous: int | None) -> int | None:
+    if follow_up["ordinal"]:
+        return _step_number(follow_up["ordinal"])
+    completed = follow_up["completed_before"] or follow_up["completed_after"]
+    if completed:
+        return _step_number(completed) + 1
+    if previous is None:
+        return None
+    relative = follow_up["relative"]
+    if relative.startswith("上"):
+        return previous - 1
+    if relative.startswith("这"):
+        return previous
+    return previous + 1
 
 
 def _excerpt(text: str) -> str:
@@ -288,10 +353,56 @@ def _manual_sections(content: str) -> list[str]:
     return [content[start:end] for start, end in zip(boundaries, boundaries[1:])]
 
 
+def _procedure_sections(section: str) -> list[str]:
+    """Keep consecutive steps together without entering a new numbered procedure."""
+    lines = section.splitlines(keepends=True)
+    steps = _primary_steps(lines)
+    if not steps:
+        return [section]
+    boundaries = [0]
+    previous = None
+    current_depth = None
+    procedure_depth = None
+    next_heading = None
+    next_sibling = None
+    for index, line in enumerate(lines):
+        heading = _MARKDOWN_HEADING.match(line)
+        if heading and _numbered_line(line) is None:
+            current_depth = len(heading[1])
+            if next_heading is None:
+                next_heading = index
+            if next_sibling is None and (procedure_depth is None or current_depth <= procedure_depth):
+                next_sibling = index
+        ordinal = steps.get(index)
+        if ordinal is not None:
+            if previous is None:
+                procedure_depth = current_depth
+            elif next_sibling is not None or ordinal <= previous:
+                start = next_sibling if next_sibling is not None else next_heading
+                boundaries.append(start if start is not None else index)
+                procedure_depth = current_depth
+            previous, next_heading, next_sibling = ordinal, None, None
+    boundaries.append(len(lines))
+    return ["".join(lines[start:end]) for start, end in zip(boundaries, boundaries[1:])]
+
+
+def _passage_sections(content: str, code: re.Pattern[str] | None) -> tuple[list[str], bool]:
+    exact = _error_sections(content, code) if code else []
+    sections = [
+        procedure for section in exact or _manual_sections(content)
+        for procedure in _procedure_sections(section)
+    ]
+    with_body = [section for section in sections if not _MARKDOWN_HEADING.fullmatch(section.strip())]
+    return with_body or sections, bool(exact)
+
+
+def _procedure_id(section: str) -> str:
+    return sha256(section.strip().encode()).hexdigest()
+
+
 def _relevant_passage(content: str, terms: set[str], code: re.Pattern[str] | None) -> tuple[str, str]:
     content = content.strip()
-    named_sections = _error_sections(content, code) if code else []
-    sections = named_sections or _manual_sections(content)
+    sections, named_sections = _passage_sections(content, code)
     passages = [
         (section, chunk)
         for section in sections
@@ -317,21 +428,33 @@ def _relevant_passage(content: str, terms: set[str], code: re.Pattern[str] | Non
 
     section, chunk = max(passages, key=rank, default=("", ""))
     score, _ = rank((section, chunk))
-    return (section, chunk) if chunk and (score or code) else (content, _excerpt(content))
+    if not chunk:
+        return "", ""
+    if not (score or code) and section.strip() == content:
+        return section, _excerpt(content)
+    return section, chunk
+
+
+def _cited_procedure(content: str, context: FollowUpContext, code: re.Pattern[str] | None) -> str:
+    if not context.procedure_id:
+        return _relevant_passage(content, _passage_terms(context.question), code)[0]
+    sections, _ = _passage_sections(content.strip(), code)
+    return next((section for section in sections if _procedure_id(section) == context.procedure_id), "")
 
 
 def _numbered_step(content: str, ordinal: int) -> str:
     lines = content.splitlines()
-    for position, line in enumerate(lines):
-        match = _STEP_LINE.match(unicodedata.normalize("NFKC", line))
-        if not match or _step_number(next(value for value in match.groups() if value)) != ordinal:
+    steps = _primary_steps(lines)
+    for position, number in steps.items():
+        if number != ordinal:
             continue
-        section = [line.strip()]
-        for continuation in lines[position + 1:position + 13]:
+        section = [lines[position].strip()]
+        for index in range(position + 1, min(position + 13, len(lines))):
+            continuation = lines[index]
             candidate = unicodedata.normalize("NFKC", continuation)
-            if _STEP_LINE.match(candidate) or candidate.lstrip().startswith("#"):
+            if index in steps or candidate.lstrip().startswith("#"):
                 break
-            section.append(continuation.strip())
+            section.append(continuation.rstrip())
         return _excerpt("\n".join(section).strip())
     return ""
 
@@ -357,34 +480,42 @@ def answer(user_id: str, question: str, edition_id: str, conversation_id: str = 
                         authorized_edition=authorized_edition)
         follow_up = _match_follow_up(question)
         retry = follow_up is not None and follow_up["retry"] is not None
-        requested_step = follow_up["ordinal"] if follow_up else None
-        context, primary_source, seen, prior_code = "", "", set(), None
+        requested_step = None
+        context = None
         if follow_up:
-            context, primary_source, seen, prior_code = _follow_up_context(db, user_id, conversation_id, authorized_edition)
+            context = _follow_up_context(db, user_id, conversation_id, authorized_edition)
             if not context:
                 message = ("请补充正在排查的功能、已尝试的步骤及完整报错，或提交人工工单继续排查。"
                            if retry else "请补充正在排查的功能、卡在哪一步或具体报错，我会继续查找解法。")
                 return stop("needs_follow_up_context", message, retry, authorized_edition=authorized_edition)
-            if not retry and not requested_step:
-                return stop("needs_step_position", "你刚完成了哪一步？可以告诉我步骤编号或画面上的报错。",
-                            authorized_edition=authorized_edition)
+            if not retry:
+                requested_step = _requested_step(follow_up, context.step)
+                if requested_step is None:
+                    return stop("needs_step_position", "你刚完成了哪一步？可以告诉我步骤编号或画面上的报错。",
+                                authorized_edition=authorized_edition)
+                if requested_step < 1:
+                    return stop("first_documented_step", "上一条引用的是第 1 步。你可以问“这一步怎么做”，或描述你卡住的位置。",
+                                authorized_edition=authorized_edition)
         corpus = _edition_corpus(db, authorized_edition)
 
-    code = _error_code(question) or prior_code
+    code = _error_code(question) or (context.code if context else None)
     steps = {}
-    if requested_step:
-        ordinal = _step_number(requested_step)
-        context_terms = _passage_terms(context)
-        steps = {doc["id"]: step for doc in corpus if doc["id"] == primary_source
-                 and (step := _numbered_step(_relevant_passage(doc["content"], context_terms, code)[0], ordinal))}
+    if requested_step and context:
+        steps = {doc["id"]: (section, step) for doc in corpus if doc["id"] == context.primary_source
+                 and (section := _cited_procedure(doc["content"], context, code))
+                 and (step := _numbered_step(section, requested_step))}
         corpus = [doc for doc in corpus if doc["id"] in steps]
-    if retry:
-        corpus = [doc for doc in corpus if doc["id"] not in seen]
+    if retry and context:
+        corpus = [doc for doc in corpus if doc["id"] not in context.seen]
 
-    query = f"{context}\n{question}" if context else question
+    query = f"{context.question}\n{question}" if context else question
     hits, mode = _search_evidence(query, corpus, code)
     if not hits:
         if requested_step:
+            if follow_up and not follow_up["ordinal"]:
+                return stop("requested_step_not_found",
+                            f"最近的排查资料中找不到可引用的第{requested_step}步。如果问题还没解决，可以描述现在的结果，或提交人工工单。",
+                            True, authorized_edition=authorized_edition)
             return stop("requested_step_not_found", f"最近的排查资料中找不到可引用的第{requested_step}步。请告诉我你在看哪份说明，或描述当前界面。",
                         authorized_edition=authorized_edition)
         if retry:
@@ -395,9 +526,11 @@ def answer(user_id: str, question: str, edition_id: str, conversation_id: str = 
     registry = citations.SourceRegistry()
     terms = _passage_terms(query)
     blocks = []
+    source_sections = {}
     for hit in hits:
         registry.register(hit)
-        excerpt = steps[hit["id"]] if requested_step else _relevant_passage(hit["content"], terms, code)[1]
+        section, excerpt = steps[hit["id"]] if requested_step else _relevant_passage(hit["content"], terms, code)
+        source_sections[hit["id"]] = _procedure_id(section)
         blocks.append(f"《{hit['title']}》\n{excerpt}")
     if requested_step:
         intro = f"以下是 {selected['product']} · {selected['name']} 排查资料中的第{requested_step}步："
@@ -406,7 +539,10 @@ def answer(user_id: str, question: str, edition_id: str, conversation_id: str = 
     else:
         intro = f"以下是 {selected['product']} · {selected['name']} 的相关资料摘录："
     stage = "contextual_scoped_retrieval" if context else "scoped_retrieval"
+    sources = [{**source, "procedure_id": source_sections[source["id"]]} for source in citations.public_sources(registry)]
+    if requested_step:
+        sources = [{**source, "step_number": requested_step} for source in sources]
     return ProductReply(
-        intro + "\n\n" + "\n\n".join(blocks), citations.public_sources(registry), False,
+        intro + "\n\n" + "\n\n".join(blocks), sources, False,
         [{"kind": "observe", "count": len(hits), "stage": stage}], mode, authorized_edition,
     )

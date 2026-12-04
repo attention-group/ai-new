@@ -108,10 +108,10 @@ def _remember_turn(db, conversation, at, question, edition, source):
         Message(id=answer_id, conversation_id=conversation, role="assistant", content="历史回答内容", at=at + 1),
     ])
     db.flush()
-    source_ids = [source] if isinstance(source, str) else source or []
+    source_items = [source] if isinstance(source, str) else source or []
     db.add(AnswerContext(
         message_id=answer_id, question_message_id=question_id, edition_id=edition,
-        sources=json.dumps([{"id": source_id} for source_id in source_ids]), tried_step="",
+        sources=json.dumps([item if isinstance(item, dict) else {"id": item} for item in source_items]), tried_step="",
     ))
 
 
@@ -279,6 +279,118 @@ def test_relative_follow_up_asks_how_far_customer_has_reached(scoped_stack):
     assert not result["sources"]
     assert result["trace"][0]["reason"] == "needs_step_position"
     assert "完成了哪一步" in result["reply"]
+
+
+@pytest.mark.parametrize("path", ["reply", "stream"])
+def test_reports_progress_and_then_moves_through_the_cited_procedure(scoped_stack, path):
+    conversation = "buyer-session"
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id=conversation, user_id="buyer", created_at=1, updated_at=10))
+        _remember_turn(db, conversation, 2, "导出失败", "a-pro", "allowed")
+
+    completed = "第一步做完了，接下来怎么操作？"
+    second = _ask_scoped(scoped_stack, path, completed, conversation=conversation)
+    assert [(item["id"], item["step_number"]) for item in second["sources"]] == [("allowed", 2)]
+    assert "启用导出权限" in second["reply"] and "打开导出面板" not in second["reply"]
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, conversation, 4, completed, "a-pro", second["sources"])
+
+    third = _ask_scoped(scoped_stack, path, "然后呢", conversation=conversation)
+    assert [(item["id"], item["step_number"]) for item in third["sources"]] == [("allowed", 3)]
+    assert "重新启动导出任务" in third["reply"] and "启用导出权限" not in third["reply"]
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, conversation, 6, "然后呢", "a-pro", third["sources"])
+
+    previous = _ask_scoped(scoped_stack, path, "上一步怎么做", conversation=conversation)
+    assert previous["sources"][0]["step_number"] == 2
+    repeat = _ask_scoped(scoped_stack, path, "这一步是什么", conversation=conversation)
+    assert repeat["sources"][0]["step_number"] == 3
+    beyond = _ask_scoped(scoped_stack, path, "下一步", conversation=conversation)
+    assert not beyond["sources"] and beyond["suggest_ticket"]
+    assert beyond["trace"][0]["reason"] == "requested_step_not_found"
+
+
+def test_relative_step_can_follow_an_older_numbered_answer_without_new_metadata(scoped_stack):
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="buyer-session", user_id="buyer", created_at=1, updated_at=10))
+        _remember_turn(db, "buyer-session", 2, "导出失败", "a-pro", "allowed")
+        _remember_turn(db, "buyer-session", 4, "第２步怎么做", "a-pro", "allowed")
+
+    result = _ask_scoped(scoped_stack, "reply", "下一步", conversation="buyer-session")
+    assert result["sources"][0]["step_number"] == 3
+    assert "重新启动导出任务" in result["reply"]
+
+
+def test_relative_step_preserves_the_original_topic_through_a_long_procedure(scoped_stack):
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="buyer-session", user_id="buyer", created_at=1, updated_at=40))
+        _remember_turn(db, "buyer-session", 2, "导出失败", "a-pro", "allowed")
+        db.get(KnowledgeDoc, "allowed").content = "导出失败\n" + "\n".join(
+            f"{ordinal}. 核对导出配置 {ordinal}" for ordinal in range(1, 13)
+        )
+        for ordinal in range(1, 11):
+            question = "第一步怎么做" if ordinal == 1 else "下一步"
+            _remember_turn(db, "buyer-session", 2 + ordinal * 2, question, "a-pro",
+                           [{"id": "allowed", "step_number": ordinal}])
+
+    result = _ask_scoped(scoped_stack, "reply", "下一步", conversation="buyer-session")
+    assert result["sources"][0]["step_number"] == 11
+    assert "核对导出配置 11" in result["reply"]
+
+
+@pytest.mark.parametrize(("question", "content"), [
+    ("导出排查", "## 前置配置\n1. 检查路径。\n\n## 高级设置\n1. 退出程序。\n2. 清空所有缓存。"),
+    ("初始配置", "# 手册\n## 使用说明\n### 初始配置\n1. 检查路径。\n" + "操作背景。" * 140
+     + "\n### 高级设置\n1. 退出程序。\n2. 清空所有缓存。"),
+    ("初始配置", "# 手册\n## 使用说明\n### 初始配置\n1. 检查路径。\n" + "操作背景。" * 140
+     + "\n### 高级设置\n2. 清空所有缓存。"),
+])
+def test_reported_progress_does_not_take_a_numbered_step_from_a_different_section(scoped_stack, question, content):
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="buyer-session", user_id="buyer", created_at=1, updated_at=10))
+        doc = db.get(KnowledgeDoc, "allowed")
+        doc.title = question
+        doc.content = content
+    first = _ask_scoped(scoped_stack, "reply", question, conversation="buyer-session")
+    assert first["sources"] and "检查路径" in first["reply"]
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, "buyer-session", 2, question, "a-pro", first["sources"])
+
+    result = _ask_scoped(scoped_stack, "reply", "第一步做完了，下一步呢", conversation="buyer-session")
+    assert not result["sources"] and result["suggest_ticket"]
+    assert "清空所有缓存" not in result["reply"]
+
+
+def test_progress_ignores_nested_list_numbering_but_keeps_nested_instructions(scoped_stack):
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="buyer-session", user_id="buyer", created_at=1, updated_at=10))
+        _remember_turn(db, "buyer-session", 2, "导出失败", "a-pro", "allowed")
+        db.get(KnowledgeDoc, "allowed").content = (
+            "## 导出排查\n1. 设置导出选项\n   1. 打开设置面板\n   2. 选择输出格式\n2. 核对导出文件"
+        )
+
+    first = _ask_scoped(scoped_stack, "reply", "第一步是什么", conversation="buyer-session")
+    assert "选择输出格式" in first["reply"]
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, "buyer-session", 4, "第一步是什么", "a-pro", first["sources"])
+    second = _ask_scoped(scoped_stack, "stream", "下一步", conversation="buyer-session")
+    assert second["sources"][0]["step_number"] == 2
+    assert "核对导出文件" in second["reply"] and "选择输出格式" not in second["reply"]
+
+
+@pytest.mark.parametrize("retry_source", [None, "allowed"])
+def test_steps_do_not_inherit_progress_across_a_retry_or_version_change(scoped_stack, retry_source):
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="multi-session", user_id="multi", created_at=1, updated_at=10))
+        _remember_turn(db, "multi-session", 2, "导出失败", "a-pro", "allowed")
+        _remember_turn(db, "multi-session", 4, "第二步怎么做", "a-pro", [{"id": "allowed", "step_number": 2}])
+        _remember_turn(db, "multi-session", 6, "还是不行", "a-pro", retry_source)
+
+    retry = _ask_scoped(scoped_stack, "reply", "下一步", user="multi", edition="a-pro", conversation="multi-session")
+    assert not retry["sources"] and retry["trace"][0]["reason"] == "needs_step_position"
+    switched = _ask_scoped(scoped_stack, "stream", "我已经完成了第１步，下一步", user="multi",
+                            edition="b-pro", conversation="multi-session")
+    assert not switched["sources"] and switched["trace"][0]["reason"] == "needs_follow_up_context"
 
 
 @pytest.mark.parametrize("path", ["reply", "stream"])
