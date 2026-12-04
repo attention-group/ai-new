@@ -5,8 +5,8 @@
 设计要点：
 - 检索入口 ``search_knowledge`` 返回按相关性降序的条目列表，条目字段
   保持 ``id/title/kind/content/keywords`` 不变，调用方无需感知检索实现。
-- 检索分为「分词 → 打分 → 归一化 → 排序」四步。分词只做中文单字 + 英文
-  词元切分，不引入额外依赖；打分使用标准 BM25，并对无界分数做归一化，
+- 检索分为「分词 → 打分 → 归一化 → 排序」四步。分词支持英文词元、标题与
+  关键词的中文单字，以及正文的连续汉字片段；打分使用 BM25 和正文匹配，
   使不同查询的分数可比较，也为后续与向量分数融合留出统一的 [0, 1] 量纲。
 """
 
@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
 from numbers import Integral, Real
@@ -33,20 +34,24 @@ from backend.services.retrieval_config import RetrievalConfig, load_retrieval_co
 
 # 检索结果缓存：检索是纯函数（同一 query + 同一资料集必得同一结果），
 # 因此整条结果可直接缓存；资料集变化时由版本号让旧缓存自然失效。
-_SEARCH_CACHE_PREFIX = "retrieval:kw"
+_SEARCH_CACHE_PREFIX = "retrieval:kw:2"
 _SEARCH_CACHE_TTL = 300
 _CORPUS_VERSION_KEY = "retrieval:corpus_version"
 
 # BM25 参数：k1 控制词频饱和速度，b 控制文档长度归一化强度
 _BM25_K1 = 1.5
 _BM25_B = 0.75
+_HAN_BODY_WEIGHT = 0.5
 
 # 中文按单字切分、英文/数字按连续词元切分
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]")
+_HAN_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_ASCII_WORD_RE = re.compile(r"[a-zA-Z0-9]+")
+_HAN_QUESTION_WORD_RE = re.compile(r"怎么做|怎么办|如何操作|是什么|请问|怎么|如何|什么")
 
 # 中文单字在正文中的区分度很低（「天」「日」「的」等几乎每篇都有），
 # 直接参与打分会让任意一句话都命中。约定：单字只用于匹配人工标注的
-# 标题与关键词，正文匹配要求至少两个字符的连续词元。
+# 标题与关键词，正文通过连续汉字片段独立匹配。
 def _is_single_cjk(token: str) -> bool:
     return len(token) == 1 and "\u4e00" <= token <= "\u9fff"
 
@@ -83,6 +88,19 @@ class SearchResult:
 def tokenize(text: str) -> list[str]:
     """切分为检索词元：英文按词、中文按单字。"""
     return [t.lower() for t in _TOKEN_RE.findall(text or "")]
+
+
+def _han_ngrams(text: str, width: int) -> Iterator[str]:
+    for run in _HAN_RUN_RE.finditer(text or ""):
+        for start in range(run.start(), run.end() - width + 1):
+            yield text[start : start + width]
+
+
+def _ascii_words(text: str) -> Iterator[str]:
+    for match in _ASCII_WORD_RE.finditer(text or ""):
+        word = match.group()
+        if not word.isdigit():
+            yield word.lower()
 
 
 def _active_document():
@@ -133,16 +151,10 @@ def list_document_summaries(
 
 
 def _doc_tokens(item: dict) -> list[str]:
-    """文档检索用的词元集合。
-
-    标题与关键词是人工标注的强信号，重复计入以提升权重；
-    正文是主要证据来源。正文只保留双字及以上词元，避免单字泛词
-    导致任意查询都命中。
-    """
+    """文档 BM25 使用的词元。标题与关键词重复计入以提升权重。"""
     title_tokens = tokenize(item.get("title", ""))
     keyword_tokens = [tokenize(k) for k in item.get("keywords", [])]
-    body_tokens = [t for t in tokenize(item.get("content", "")) if not _is_single_cjk(t)]
-    tokens = list(body_tokens)
+    tokens = [t for t in tokenize(item.get("content", "")) if not _is_single_cjk(t)]
     tokens.extend(title_tokens * 2)
     for kt in keyword_tokens:
         tokens.extend(kt * 2)
@@ -198,6 +210,36 @@ def _normalize(scores: list[float]) -> list[float]:
     if max_score <= 0:
         return [0.0] * len(scores)
     return [s / max_score for s in scores]
+
+
+def _keyword_scores(query: str, docs: list[dict]) -> list[float]:
+    """独立匹配中文正文，正文无命中时保留 BM25 排序与分数。"""
+    body_query = _HAN_QUESTION_WORD_RE.sub(" ", query or "")
+    query_tokens = tokenize(body_query) or tokenize(query)
+    scores = _normalize(_bm25_scores(query_tokens, docs))
+    width = 2 if sum(character.isalnum() for character in body_query) == 2 else 3
+    terms = set(_han_ngrams(body_query, width))
+    if not terms:
+        return scores
+
+    ascii_terms = set(_ascii_words(body_query))
+    for i, doc in enumerate(docs):
+        matched = set()
+        for term in _han_ngrams(doc.get("content", ""), width):
+            if term in terms:
+                matched.add(term)
+                if len(matched) == len(terms):
+                    break
+        # 至少覆盖一半查询片段，避免仅凭通用症状召回无关正文。
+        if len(matched) * 2 < len(terms):
+            continue
+        if ascii_terms:
+            # 混合查询要求至少一个显式英文或字母数字关键词支持正文命中。
+            fields = (doc.get("title", ""), *doc.get("keywords", []), doc.get("content", ""))
+            if not any(word in ascii_terms for text in fields for word in _ascii_words(text)):
+                continue
+        scores[i] += _HAN_BODY_WEIGHT * len(matched) / len(terms)
+    return _normalize(scores)
 
 
 def _corpus_version() -> str:
@@ -307,9 +349,7 @@ def _search_via_go(query: str, docs: list[dict], top_k: int) -> list[dict] | Non
 
 def _search_locally(query: str, docs: list[dict], top_k: int) -> list[dict]:
     """本地 BM25 实现：Go 服务未配置或不可用时的降级路径。"""
-    query_tokens = tokenize(query)
-    raw_scores = _bm25_scores(query_tokens, docs)
-    norm_scores = _normalize(raw_scores)
+    norm_scores = _keyword_scores(query, docs)
 
     results: list[SearchResult] = []
     for item, score in zip(docs, norm_scores):

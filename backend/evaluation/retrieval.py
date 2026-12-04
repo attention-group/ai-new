@@ -118,7 +118,7 @@ def evaluate(dataset: Dataset, *, top_k: int = 3) -> dict:
     by_id = {d['id']: d for d in docs}
     cases = []
     for query in dataset.queries:
-        scores = knowledge._normalize(knowledge._bm25_scores(knowledge.tokenize(query.query), docs))
+        scores = knowledge._keyword_scores(query.query, docs)
         keyword = [{**doc, 'score': score, 'match_type':'keyword'} for doc, score in zip(docs, scores) if score > 0]
         keyword.sort(key=lambda item: -item['score'])
         depth = cfg.prefetch_depth(top_k)

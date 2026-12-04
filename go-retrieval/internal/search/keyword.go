@@ -2,13 +2,25 @@ package search
 
 import (
 	"math"
+	"slices"
 	"sort"
+	"strings"
+	"unicode"
 )
 
 // BM25 参数：k1 控制词频饱和速度，b 控制文档长度归一化强度。
 const (
 	bm25K1 = 1.5
 	bm25B  = 0.75
+
+	// 正文证据最多加 0.5 分，保留标题、关键词及英文词元的 BM25 信号。
+	hanBodyWeight = 0.5
+)
+
+// 常见提问措辞与主题词分开，较长的措辞优先替换。
+var keywordQuestionWords = strings.NewReplacer(
+	"怎么做", " ", "怎么办", " ", "如何操作", " ", "是什么", " ",
+	"请问", " ", "怎么", " ", "如何", " ", "什么", " ",
 )
 
 // KeywordSearch 用 BM25 对文档打分，返回降序的 topK 结果。
@@ -18,7 +30,11 @@ const (
 //
 // 并发安全：只读取传入切片，不修改文档集合，可被多个 goroutine 同时调用。
 func KeywordSearch(query string, docs []Document, topK int) []Result {
-	queryTokens := tokenize(query)
+	bodyQuery := keywordQuestionWords.Replace(query)
+	queryTokens := tokenize(bodyQuery)
+	if len(queryTokens) == 0 {
+		queryTokens = tokenize(query)
+	}
 	if len(queryTokens) == 0 || len(docs) == 0 || topK <= 0 {
 		return nil
 	}
@@ -30,9 +46,6 @@ func KeywordSearch(query string, docs []Document, topK int) []Result {
 		totalLen += len(docTokens[i])
 	}
 	avgLen := float64(totalLen) / float64(len(docs))
-	if avgLen == 0 {
-		return nil
-	}
 
 	// 只统计查询词的文档频次，DF 表不需要覆盖全部词元
 	wanted := make(map[string]struct{}, len(queryTokens))
@@ -76,7 +89,69 @@ func KeywordSearch(query string, docs []Document, topK int) []Result {
 	}
 
 	normalize(scores)
-	return collect(docs, scores, MatchKeyword, topK)
+	addHanBodyScores(bodyQuery, docs, scores)
+	results := collect(docs, scores, MatchKeyword, topK)
+	if totalLen == 0 && len(results) == 0 {
+		return nil
+	}
+	return results
+}
+
+// addHanBodyScores 独立匹配正文，正文无命中时保留 BM25 排序与分数。
+func addHanBodyScores(bodyQuery string, docs []Document, scores []float64) {
+	lettersAndNumbers := 0
+	for _, character := range bodyQuery {
+		if unicode.IsLetter(character) || unicode.IsNumber(character) {
+			lettersAndNumbers++
+		}
+	}
+	width := 3
+	if lettersAndNumbers == 2 {
+		width = 2
+	}
+	terms := make(map[string]struct{})
+	for term := range hanNgrams(bodyQuery, width) {
+		terms[term] = struct{}{}
+	}
+	if len(terms) == 0 {
+		return
+	}
+
+	asciiTerms := make(map[string]struct{})
+	for word := range asciiWords(bodyQuery) {
+		asciiTerms[word] = struct{}{}
+	}
+	matchesASCIITerm := func(text string) bool {
+		for word := range asciiWords(text) {
+			if _, ok := asciiTerms[word]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	for i, doc := range docs {
+		matched := make(map[string]struct{}, len(terms))
+		for term := range hanNgrams(doc.Content, width) {
+			if _, ok := terms[term]; ok {
+				matched[term] = struct{}{}
+				if len(matched) == len(terms) {
+					break
+				}
+			}
+		}
+		// 至少覆盖一半查询片段，避免仅凭通用症状召回无关正文。
+		if len(matched)*2 < len(terms) {
+			continue
+		}
+		// 混合查询要求至少一个显式英文或字母数字关键词支持正文命中。
+		if len(asciiTerms) > 0 && !matchesASCIITerm(doc.Title) &&
+			!slices.ContainsFunc(doc.Keywords, matchesASCIITerm) && !matchesASCIITerm(doc.Content) {
+			continue
+		}
+		scores[i] += hanBodyWeight * float64(len(matched)) / float64(len(terms))
+	}
+	normalize(scores)
 }
 
 // normalize 把分数缩放到 [0,1]，以列表最大值为基准；全零时保持全零。
