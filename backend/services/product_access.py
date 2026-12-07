@@ -179,9 +179,30 @@ _STEP_LINE = re.compile(
 )
 _CHINESE_STEPS = dict(zip("一二三四五六七八九十两", (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2)))
 _EXCERPT_LENGTH = 500
+_ERROR_IDENTIFIER = r"[a-z]*[0-9][a-z0-9]*(?:[._-][a-z0-9]+)*"
+_STANDALONE_IDENTIFIER = rf"(?:(?=[a-z]){_ERROR_IDENTIFIER}|[0-9]{{3,}})"
+_CURRENT_MENTION = r"(?:现在|目前|当前|这次|而是|\bnow\b)"
+_ERROR_NEGATION = r"(?:不是|并非|不再(?:是)?|没有)"
 _ERROR_CODE = re.compile(
+    rf"(?P<current>{_CURRENT_MENTION}\s*(?:又|还|仍然|仍|还是)?\s*(?:提示|出现|显示)?\s*)?"
+    rf"(?P<negated>{_ERROR_NEGATION}\s*)?"
     r"(?P<label>报错|错误代码|错误码|error\s+code)\s*[了是为]?\s*[:#]?\s*[\x60'\"(]?\s*"
-    r"(?P<code>[a-z]*[0-9][a-z0-9]*(?:[._-][a-z0-9]+)*)(?![a-z0-9])"
+    rf"(?P<code>{_ERROR_IDENTIFIER})(?![a-z0-9])"
+)
+_CORRECTED_ERROR_CODE = re.compile(
+    rf"{_CURRENT_MENTION}\s*(?:(?P<transition>变成|变为|改为)|(?:显示|是)|"
+    rf"{_ERROR_NEGATION}\s*{_ERROR_IDENTIFIER}\s*[,、]?\s*(?:而是|是))"
+    rf"\s*[:#]?\s*[\x60'\"(]?\s*(?P<code>{_STANDALONE_IDENTIFIER})(?![a-z0-9]|[._-][a-z0-9])"
+)
+_RETRACTED_ERROR_CODE = re.compile(
+    rf"{_CURRENT_MENTION}\s*{_ERROR_NEGATION}\s*(?P<code>{_STANDALONE_IDENTIFIER})(?![a-z0-9]|[._-][a-z0-9])"
+)
+_BARE_ERROR_CODE = re.compile(
+    rf"(?:{_CURRENT_MENTION}\s*是\s*)?[\x60'\"(]?\s*(?P<code>{_STANDALONE_IDENTIFIER})[\x60'\"。!?)]*"
+)
+_LISTED_ERROR_CODE = re.compile(
+    r"\s*[\x60'\")]*\s*(?P<separator>[/,、]|或者|或|和|与|\bor\b|\band\b)\s*"
+    rf"[\x60'\"(]?\s*(?P<code>{_STANDALONE_IDENTIFIER})(?![a-z0-9]|[._-][a-z0-9])"
 )
 _MARKDOWN_HEADING = re.compile(r"(?m)^ {0,3}(#{1,6})[ \t]+([^\r\n]+)")
 _PASSAGE_WORD = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}")
@@ -254,7 +275,7 @@ def _follow_up_context(
                 elif prior["ordinal"]:  # Older saved answers did not include the step in their citation.
                     previous_step = _step_number(prior["ordinal"])
         if references and code is None:
-            code = _error_code(content)
+            code, _ = _reported_error(content)
         seen.update(source["id"] for source in references)
         if prior:
             continue
@@ -306,26 +327,107 @@ def _excerpt(text: str) -> str:
     return text[:_EXCERPT_LENGTH] + ("…" if len(text) > _EXCERPT_LENGTH else "")
 
 
-def _error_code(question: str) -> re.Pattern[str] | None:
-    question = unicodedata.normalize("NFKC", question).casefold()
-    match = _ERROR_CODE.search(question)
-    if not match:
-        return None
-    identifier = match["code"]
-    if match["label"] == "报错" and identifier.isdigit() and question[match.end():].lstrip().startswith(("次", "回", "条", "个")):
-        return None
+def _code_prefix(identifier: str) -> str:
+    return re.match(r"[a-z]*", identifier)[0]
+
+
+def _listed_error_codes(question: str, match: re.Match[str]) -> set[str]:
+    codes = {match["code"]}
+    end = match.end()
+    while listed := _LISTED_ERROR_CODE.match(question, end):
+        if listed["separator"] in (",", "、") and _code_prefix(listed["code"]) != _code_prefix(match["code"]):
+            break
+        if _is_report_count(question, listed):
+            break
+        codes.add(listed["code"])
+        end = listed.end()
+    return codes
+
+
+def _is_report_count(question: str, match: re.Match[str]) -> bool:
+    return match["code"].isdigit() and question[match.end():].lstrip().startswith(("次", "回", "条", "个"))
+
+
+def _exact_error(identifier: str) -> re.Pattern[str]:
     code = re.escape(identifier)
     return re.compile(r"(?<![a-z0-9])(?<![a-z0-9][._-])" + code + r"(?![a-z0-9]|[._-][a-z0-9])")
+
+
+def _reported_error(question: str) -> tuple[re.Pattern[str] | None, bool]:
+    """Choose a uniquely marked current code, or ask when several codes remain."""
+    question = unicodedata.normalize("NFKC", question).casefold().strip()
+    if bare := _BARE_ERROR_CODE.fullmatch(question):
+        return _exact_error(bare["code"]), False
+    reported: set[str] = set()
+    current: set[str] = set()
+    negated: set[str] = set()
+    positive_mentions: dict[str, int] = {}
+    has_current_report = False
+    first_report_end = 0
+    for match in _ERROR_CODE.finditer(question):
+        if match["label"] == "报错" and _is_report_count(question, match):
+            continue
+        if not reported:
+            first_report_end = match.end()
+        codes = _listed_error_codes(question, match)
+        if match["negated"]:
+            negated.update(codes)
+            current.difference_update(codes)
+            continue
+        negated.difference_update(codes)
+        positive_mentions.update(dict.fromkeys(codes, match.start()))
+        reported.update(codes)
+        if match["current"]:
+            has_current_report = True
+            current.update(codes)
+    if first_report_end:
+        prefixes = {_code_prefix(code) for code in reported}
+        prefixes.discard("")
+        numeric_widths = {len(code) for code in reported if code.isdigit()}
+        for retraction in _RETRACTED_ERROR_CODE.finditer(question, first_report_end):
+            if positive_mentions.get(retraction["code"], len(question)) < retraction.start():
+                negated.add(retraction["code"])
+                current.discard(retraction["code"])
+        for correction in _CORRECTED_ERROR_CODE.finditer(question, first_report_end):
+            identifier = correction["code"]
+            prefix = _code_prefix(identifier)
+            suffix = question[correction.end():].lstrip()
+            compact_transition = correction["transition"] and len(prefix) <= 3 and len(identifier) - len(prefix) <= 5
+            same_numeric_format = identifier.isdigit() and len(identifier) in numeric_widths
+            measured_value = suffix.startswith(("版", "年", "元", "次", "回", "条", "个", "页", "%"))
+            if not measured_value and (prefix in prefixes or same_numeric_format or compact_transition):
+                has_current_report = True
+                current.update(_listed_error_codes(question, correction))
+    candidates = current if has_current_report else reported - negated
+    if len(candidates) != 1:
+        return None, len(candidates) > 1 or bool(negated)
+    return _exact_error(next(iter(candidates))), False
 
 
 def _contains_code(text: str, code: re.Pattern[str]) -> bool:
     return bool(code.search(unicodedata.normalize("NFKC", text).casefold()))
 
 
+def _error_code(question: str) -> re.Pattern[str] | None:
+    code, needs_confirmation = _reported_error(question)
+    # The upload search preview has no conversational clarification state.
+    return re.compile(r"(?!)") if needs_confirmation else code
+
+
 def _search_evidence(query: str, corpus: list[dict], code: re.Pattern[str] | None) -> tuple[list[dict], str]:
     if code:
         corpus = [doc for doc in corpus if _contains_code(doc["title"], code) or _contains_code(doc["content"], code)]
         query = unicodedata.normalize("NFKC", query)
+        named = [doc for doc in corpus if _contains_code(doc["title"], code) or _error_sections(doc["content"], code)]
+        if named:
+            corpus = named
+        else:
+            older_codes = [_exact_error(match["code"]) for match in _ERROR_CODE.finditer(query.casefold())
+                           if not code.fullmatch(match["code"])]
+            corpus = [doc for doc in corpus if not any(
+                _contains_code(doc["title"], older) or _error_sections(doc["content"], older) for older in older_codes
+            )]
+        query = _ERROR_CODE.sub(lambda match: match[0] if code.fullmatch(match["code"]) else " ", query.casefold())
     if not corpus:
         return [], "none"
     limit = 3
@@ -518,6 +620,10 @@ def _answer(
         if _requests_handoff(question):
             return stop("handoff_requested", "可以提交人工工单，由客服继续处理。", True,
                         authorized_edition=authorized_edition)
+        reported_code, needs_confirmation = _reported_error(question)
+        if needs_confirmation:
+            return stop("confirm_error_code", "请告诉我当前屏幕出现的是哪个错误码，我会按这个报错查找解法。",
+                        authorized_edition=authorized_edition)
         follow_up = _match_follow_up(question)
         retry = follow_up is not None and follow_up["retry"] is not None
         requested_step = None
@@ -540,7 +646,7 @@ def _answer(
         if preview:
             corpus = preview.apply(corpus)
 
-    code = _error_code(question) or (context.code if context else None)
+    code = reported_code or (context.code if context else None)
     steps = {}
     if requested_step and context:
         steps = {doc["id"]: (section, step) for doc in corpus if doc["id"] == context.primary_source

@@ -521,3 +521,102 @@ def test_scoped_step_uses_a_new_error_code_from_a_grounded_retry(scoped_stack):
     answer = _ask_scoped(scoped_stack, "reply", "第二步怎么做", conversation="buyer-session")
     assert [item["id"] for item in answer["sources"]] == ["alternate"]
     assert "重新运行任务" in answer["reply"]
+
+
+@pytest.mark.parametrize("path", ["reply", "stream"])
+@pytest.mark.parametrize("question", [
+    "导出之前报错 E201，现在报错 E202，怎么处理？",
+    "导出之前报错 E201，现在变成 E202 了",
+    "导出之前报错 E201，目前出现错误码 E202",
+    "导出之前报错 E201，现在不是报错 E201，而是报错 E202",
+    "导出之前报错 E201，现在不是 E201，是 E202",
+])
+def test_scoped_current_error_takes_precedence_over_a_previous_report(scoped_stack, path, question):
+    with database.SessionLocal() as db, db.begin():
+        doc = db.get(KnowledgeDoc, "allowed")
+        doc.content = (
+            "# 导出排查\n## 报错 E201\n1. 重置旧配置。\n2. 清空旧缓存。\n\n"
+            "## 报错 E202\n1. 检查输出目录。\n2. 验证写入权限。"
+        )
+
+    answer = _ask_scoped(scoped_stack, path, question)
+    assert [source["id"] for source in answer["sources"]] == ["allowed"]
+    assert "检查输出目录" in answer["reply"] and "验证写入权限" in answer["reply"]
+    assert "清空旧缓存" not in answer["reply"]
+
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="changed-code", user_id="buyer", created_at=1, updated_at=10))
+        _remember_turn(db, "changed-code", 2, question, "a-pro", answer["sources"])
+    follow_up = _ask_scoped(scoped_stack, path, "第二步怎么做", conversation="changed-code")
+    assert "验证写入权限" in follow_up["reply"] and "清空旧缓存" not in follow_up["reply"]
+
+    unknown = _ask_scoped(scoped_stack, path, "之前报错 E201，目前报错 E203")
+    assert not unknown["sources"] and unknown["suggest_ticket"]
+    assert "清空旧缓存" not in unknown["reply"]
+
+
+@pytest.mark.parametrize("question", [
+    "导出报错 E201，又报错 E202",
+    "导出报错 E201 或 E202 怎么处理",
+    "现在报错 E201、E202，怎么处理",
+    "导出时错误码 401/403",
+    "导出时错误码 401 或 403",
+])
+def test_scoped_multiple_error_codes_without_one_current_code_ask_customer_to_confirm(scoped_stack, question):
+    with database.SessionLocal() as db, db.begin():
+        db.get(KnowledgeDoc, "allowed").content = (
+            "## 报错 E201\n清空旧缓存。\n\n## 报错 E202\n检查写入权限。"
+        )
+
+    answer = _ask_scoped(scoped_stack, "reply", question)
+    assert answer["trace"][0]["reason"] == "confirm_error_code"
+    assert "当前" in answer["reply"] and "错误码" in answer["reply"]
+    assert not answer["sources"] and not answer["suggest_ticket"]
+
+
+@pytest.mark.parametrize("detail", ["现在是 Windows11", "现在改为 2024 版", "Python3.12 环境"])
+def test_scoped_environment_details_do_not_override_the_reported_error(scoped_stack, detail):
+    with database.SessionLocal() as db, db.begin():
+        db.get(KnowledgeDoc, "allowed").content = "## 报错 E201\n检查输出位置。"
+    answer = _ask_scoped(scoped_stack, "reply", f"导出报错 E201，{detail}")
+    assert [source["id"] for source in answer["sources"]] == ["allowed"]
+    assert "检查输出位置" in answer["reply"]
+
+
+@pytest.mark.parametrize("old_title", ["导出报错 E201", "导出排查"])
+def test_scoped_changed_error_does_not_cite_an_older_article_that_only_cross_references_it(scoped_stack, old_title):
+    with database.SessionLocal() as db, db.begin():
+        old = db.get(KnowledgeDoc, "allowed")
+        old.title = old_title
+        old.content = "## 报错 E201\n清空旧缓存并恢复默认配置。若报错 E202 请翻到下一篇。"
+    question = "导出之前报错 E201，现在报错 E202"
+    missing = _ask_scoped(scoped_stack, "reply", question)
+    assert not missing["sources"] and missing["suggest_ticket"]
+
+    with database.SessionLocal() as db, db.begin():
+        db.add(KnowledgeDoc(id="current", title="导出报错 E202", kind="manual", keywords=["导出"],
+                            content="检查输出目录的写入权限。"))
+        db.flush()
+        db.execute(knowledge_editions.insert().values(knowledge_id="current", edition_id="a-pro"))
+    for query in (question, "E202", "现在是 E202"):
+        answer = _ask_scoped(scoped_stack, "reply", query)
+        assert [source["id"] for source in answer["sources"]] == ["current"]
+        assert "检查输出目录" in answer["reply"] and "清空旧缓存" not in answer["reply"]
+
+
+@pytest.mark.parametrize(("old", "new"), [("401", "403"), ("E201", "H202")])
+def test_scoped_explicit_transition_accepts_a_new_code_format(scoped_stack, old, new):
+    with database.SessionLocal() as db, db.begin():
+        db.get(KnowledgeDoc, "allowed").content = (
+            f"## 报错 {old}\n清空旧缓存。\n\n## 报错 {new}\n检查写入权限。"
+        )
+    answer = _ask_scoped(scoped_stack, "reply", f"导出之前报错 {old}，现在变成 {new}")
+    assert "检查写入权限" in answer["reply"] and "清空旧缓存" not in answer["reply"]
+
+
+@pytest.mark.parametrize("query", ["之前报错 E201，现在不是 E201", "现在不是报错 E201"])
+def test_scoped_retracted_error_is_not_used_as_evidence(scoped_stack, query):
+    with database.SessionLocal() as db, db.begin():
+        db.get(KnowledgeDoc, "allowed").content = "## 报错 E201\n清空旧缓存。"
+    answer = _ask_scoped(scoped_stack, "reply", query)
+    assert answer["trace"][0]["reason"] == "confirm_error_code" and not answer["sources"]
