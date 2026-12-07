@@ -530,20 +530,22 @@
       });
     }
 
-    async function selectTicket(id) {
+    async function selectTicket(id, keepDetail = false) {
       const selection = ++ticketSelection;
       currentId = id;
       renderList();
       const snapshot = tickets.find(t => t.id === id);
-      if (snapshot) renderDetail(snapshot);
-      else document.getElementById('detailPane').textContent = '正在加载工单…';
+      if (!keepDetail) {
+        if (snapshot) renderDetail(snapshot);
+        else document.getElementById('detailPane').textContent = '正在加载工单…';
+      }
       try {
         const {ticket} = await adminRequest('/api/tickets/' + encodeURIComponent(id));
         if (selection === ticketSelection && view === 'tickets' && !pendingTicketUpdates.has(id)) renderDetail(ticket);
       } catch (error) {
         if (selection !== ticketSelection || view !== 'tickets') return;
         adminStatus.textContent = error.message;
-        if (!snapshot) renderDetail(null);
+        if (!snapshot && !keepDetail) renderDetail(null);
       }
     }
 
@@ -581,6 +583,7 @@
         <div class="card">
           <div class="c-title">工单信息</div>
           <div class="c-row"><span class="k">客户</span><span class="v">${escapeHtml(t.user_name)}</span></div>
+          ${t.handoff_edition ? `<div class="c-row"><span class="k">转人工时的版本</span><span class="v">${escapeHtml(t.handoff_edition.product + ' · ' + t.handoff_edition.name)}</span></div>` : ''}
           <div class="c-row"><span class="k">已尝试</span><span class="v">${escapeHtml(t.tried_steps || '—')}</span></div>
           <div class="c-row"><span class="k">依据</span><span class="v">${escapeHtml(t.evidence || '—')}</span></div>
           <div class="c-row"><span class="k">创建时间</span><span class="v">${formatTime(t.created_at)}</span></div>
@@ -607,10 +610,10 @@
       }
       document.getElementById('sendReplyBtn')?.addEventListener('click', () => {
         const content = replyInput.value.trim();
-        if (content) return updateTicket(t.id, 'reply', {content});
+        if (content) return updateTicket(t, 'reply', {content});
       });
-      document.getElementById('startTicketBtn')?.addEventListener('click', () => updateTicket(t.id, 'status', {status: 'in_progress'}));
-      document.getElementById('resolveBtn')?.addEventListener('click', () => updateTicket(t.id, 'status', {status: 'resolved'}));
+      document.getElementById('startTicketBtn')?.addEventListener('click', () => updateTicket(t, 'status', {status: 'in_progress'}));
+      document.getElementById('resolveBtn')?.addEventListener('click', () => updateTicket(t, 'status', {status: 'resolved'}));
       if (t.status === 'resolved') {
         const button = document.getElementById('draftTicketBtn');
         const status = document.getElementById('ticketActionStatus');
@@ -618,7 +621,8 @@
       }
     }
 
-    async function updateTicket(id, operation, fields) {
+    async function updateTicket(previous, operation, fields) {
+      const id = previous.id;
       const status = document.getElementById('ticketActionStatus');
       if (!authorized || pendingTicketUpdates.has(id)) return;
       pendingTicketUpdates.add(id);
@@ -626,17 +630,27 @@
       status.setAttribute('aria-busy', 'true');
       const buttons = ['sendReplyBtn', 'startTicketBtn', 'resolveBtn'].map(key => document.getElementById(key)).filter(Boolean);
       buttons.forEach(button => { button.disabled = true; });
+      let errorMessage = '';
       try {
         const {ticket} = await adminRequest('/api/tickets/' + operation, {method: 'POST', data: {ticket_id: id, ...fields}});
         if (operation === 'reply' && replyDrafts.get(id)?.trim() === fields.content) replyDrafts.delete(id);
-        if (currentId === id && view === 'tickets') renderDetail(ticket);
+        if (currentId === id && view === 'tickets') {
+          renderDetail({...ticket, handoff_edition: ticket.handoff_edition ?? previous.handoff_edition});
+        }
         await loadTickets(queuePage);
       } catch (error) {
-        status.textContent = error.message;
+        errorMessage = error.message;
+        status.textContent = errorMessage;
       } finally {
         pendingTicketUpdates.delete(id);
         status.setAttribute('aria-busy', 'false');
         buttons.forEach(button => { button.disabled = false; });
+      }
+      if (!previous.handoff_edition && currentId === id && view === 'tickets' && !pendingTicketUpdates.has(id)) {
+        await selectTicket(id, true);
+        if (errorMessage && currentId === id && view === 'tickets' && !pendingTicketUpdates.has(id)) {
+          document.getElementById('ticketActionStatus').textContent = errorMessage;
+        }
       }
     }
 

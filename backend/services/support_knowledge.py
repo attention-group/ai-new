@@ -3,13 +3,14 @@
 import time
 from uuid import uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from backend import database
-from backend.models import SupportKnowledgeDraft, Ticket
+from backend.models import Conversation, Message, SupportKnowledgeDraft, Ticket
+from backend.models.answer_feedback import AnswerContext, ChatHandoff
+from backend.models.product_access import catalog_editions, validate_editions
 from backend.models.support_knowledge import SUPPORT_DOCUMENT_PREFIX
-from backend.models.product_access import validate_editions
 from backend.services import ingest, knowledge, product_access
 
 
@@ -34,6 +35,19 @@ def _ticket_draft(db, ticket_id: str) -> SupportKnowledgeDraft | None:
     return db.scalar(select(SupportKnowledgeDraft).where(SupportKnowledgeDraft.ticket_id == ticket_id))
 
 
+def _handoff_edition(db, ticket: Ticket) -> str | None:
+    return db.scalar(
+        select(catalog_editions.c.id).select_from(ChatHandoff)
+        .join(Conversation, Conversation.id == ChatHandoff.conversation_id)
+        .join(Message, and_(Message.id == ChatHandoff.message_id,
+                            Message.conversation_id == Conversation.id, Message.role == "assistant"))
+        .join(AnswerContext, AnswerContext.message_id == Message.id)
+        .join(catalog_editions, catalog_editions.c.id == AnswerContext.edition_id)
+        .where(ChatHandoff.ticket_id == ticket.id, Conversation.user_id == ticket.user_id)
+        .order_by(ChatHandoff.created_at, ChatHandoff.message_id).limit(1)
+    )
+
+
 def create_draft(ticket_id: str, operator: str) -> dict:
     with database.SessionLocal() as db:
         existing = _ticket_draft(db, ticket_id)
@@ -44,10 +58,12 @@ def create_draft(ticket_id: str, operator: str) -> dict:
             raise ReviewError(404, "工单不存在")
         if ticket.status != "resolved":
             raise ReviewError(409, "仅已解决的工单可以沉淀知识")
+        edition = _handoff_edition(db, ticket)
         # 工单保留内部溯源。公共字段由管理员从通用解法中提炼，避免复制客户数据。
         draft = SupportKnowledgeDraft(
             id=SUPPORT_DOCUMENT_PREFIX + uuid4().hex,
             ticket_id=ticket_id, status="draft", title="", content="", source="",
+            edition_ids=[edition] if edition else None,
             revision=1, updated_at=time.time(), updated_by=operator,
         )
         db.add(draft)

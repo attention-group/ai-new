@@ -79,7 +79,6 @@ func TestCreateRollsBackNumberAndDraftOnTimelineFailure(t *testing.T) {
 func TestConversationTicketLinksPersistWithoutDuplicatingTickets(t *testing.T) {
 	writer, conn := newTestWriter(t)
 	if _, err := conn.Exec(`
-		CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);
 		CREATE TABLE conversation_tickets (conversation_id TEXT, ticket_id TEXT, PRIMARY KEY (conversation_id, ticket_id));
 		INSERT INTO conversations VALUES ('one', 'u1'), ('two', 'u1'), ('foreign', 'u2');
 	`); err != nil {

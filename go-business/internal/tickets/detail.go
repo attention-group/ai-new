@@ -39,6 +39,13 @@ func (r *Repository) Detail(ctx context.Context, id, owner string) (map[string]a
 	steps, sources := troubleshootItems(ticket.TriedSteps, false), troubleshootItems(ticket.Evidence, true)
 	replies := detailReplies(ticket.Replies, ticket.CreatedAt)
 	result := ticket.payload()
+	edition, err := readHandoffEdition(ctx, tx, ticket.ID, ticket.UserID)
+	if err != nil {
+		return nil, "", err
+	}
+	if edition != nil {
+		result["handoff_edition"] = edition
+	}
 	result["troubleshooting"] = map[string]any{
 		"tried_steps": steps, "evidence": sources, "tried_step_count": len(steps), "evidence_count": len(sources),
 		"has_tried_steps": len(steps) > 0, "has_evidence": len(sources) > 0,
@@ -60,6 +67,27 @@ func (r *Repository) Detail(ctx context.Context, id, owner string) (map[string]a
 		replyMessage = fmt.Sprintf("共 %d 条回复（人工 %d 条、系统 %d 条）", replies.Total, replies.HumanCount, replies.SystemCount)
 	}
 	return result, fmt.Sprintf("工单 %s，%s，%s", id, troubleshooting, replyMessage), nil
+}
+
+func readHandoffEdition(ctx context.Context, tx *sql.Tx, ticketID, userID string) (map[string]string, error) {
+	var id, product, name string
+	err := tx.QueryRowContext(ctx, `
+		SELECT e.id, p.name, e.name
+		FROM chat_handoffs h
+		JOIN conversations c ON c.id = h.conversation_id
+		JOIN messages m ON m.id = h.message_id AND m.conversation_id = c.id AND m.role = 'assistant'
+		JOIN answer_context a ON a.message_id = m.id
+		JOIN catalog_editions e ON e.id = a.edition_id
+		JOIN catalog_products p ON p.id = e.product_id
+		WHERE h.ticket_id = ? AND c.user_id = ?
+		ORDER BY h.created_at, h.message_id LIMIT 1`, ticketID, userID).Scan(&id, &product, &name)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"id": id, "product": product, "name": name}, nil
 }
 
 func readDetailTimeline(ctx context.Context, tx *sql.Tx, id string) ([]map[string]any, []string, any, error) {

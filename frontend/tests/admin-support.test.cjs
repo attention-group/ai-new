@@ -45,13 +45,21 @@ function page({role = 'admin', handle = () => null} = {}) {
   const html = fs.readFileSync(path.join(root, 'admin.html'), 'utf8');
   const elements = {};
   const collect = markup => {
+    const ids = [];
     for (const match of markup.matchAll(/<([\w-]+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
       elements[match[2]] = new Element(match[1], /\bhidden\b/.test(match[0]));
+      ids.push(match[2]);
     }
+    return ids;
   };
   collect(html);
   const detail = elements.detailPane;
-  Object.defineProperty(detail, 'innerHTML', {set(value) { this.text = value; collect(value); }});
+  let detailIds = [];
+  Object.defineProperty(detail, 'innerHTML', {set(value) {
+    this.text = value;
+    for (const id of detailIds) delete elements[id];
+    detailIds = collect(value);
+  }});
   const calls = [];
   const location = {};
   const context = vm.createContext({
@@ -102,7 +110,7 @@ test('admin sees feedback reasons, original question and scoped metrics', async 
 });
 
 test('resolved ticket opens a draft, publish requires saved consent, and withdrawal can be verified', async () => {
-  const draft = {id:'D1', ticket_id:'T001', status:'draft', title:'', content:'', source:'', revision:1};
+  const draft = {id:'D1', ticket_id:'T001', status:'draft', title:'', content:'', source:'', revision:1, edition_ids:['csv-pro']};
   let saved = draft;
   const {elements:e, calls} = page({handle: (url, options) => {
     if (url === base + '/drafts' && options.method === 'POST') return json({draft:saved});
@@ -125,6 +133,7 @@ test('resolved ticket opens a draft, publish requires saved consent, and withdra
   await settle();
   await e.draftTicketBtn.emit('click');
   assert.equal(e.draftView.hidden, false);
+  assert.equal(e.draftEditions.children[0].selected, true);
   assert.deepEqual(JSON.parse(calls.find(c => c.url === base + '/drafts').body), {ticket_id:'T001'});
   e.draftTitle.value = 'CSV 导出';
   e.draftContent.value = '在设置中开启权限。';
@@ -312,4 +321,52 @@ test('staff queue combines filters and pagination and displays customer messages
   assert.equal(filters.get('order'), 'customer_reply_desc');
   assert.equal(filters.get('status'), 'open,transferred_human');
   assert.equal(filters.get('page'), '1');
+});
+
+test('staff see the linked edition after opening and updating a ticket', async () => {
+  const ticket = {id:'T001', status:'open', description:'导出失败', user_name:'客户', created_at:1};
+  const handoff_edition = {id:'csv-pro', product:'CSV <工具>', name:'专业版'};
+  const {elements:e} = page({handle(url) {
+    if (url === '/api/tickets/T001') return json({
+      ticket:{...ticket, handoff_edition},
+    });
+    if (url === '/api/tickets/status') {
+      ticket.status = 'in_progress';
+      return json({ticket});
+    }
+  }});
+  await settle();
+  assert.match(e.detailPane.textContent, /转人工时的版本.*CSV &lt;工具&gt; · 专业版/);
+  await e.startTicketBtn.emit('click');
+  assert.match(e.detailPane.textContent, /转人工时的版本.*CSV &lt;工具&gt; · 专业版/);
+});
+
+for (const success of [true, false]) test('updating a queue snapshot restores the linked edition even when save ' + (success ? 'succeeds' : 'fails'), async () => {
+  const ticket = {id:'T001', status:'open', description:'导出失败', user_name:'客户', created_at:1};
+  const handoff_edition = {id:'csv-pro', product:'CSV 工具', name:'专业版'};
+  let releaseDetail;
+  let completeUpdate;
+  const {elements:e, calls} = page({handle(url) {
+    if (url.startsWith('/api/tickets?')) return json({tickets:[ticket], total:1, page:1, pages:1});
+    if (url === '/api/tickets/T001') {
+      if (releaseDetail) return json({ticket:{...ticket, handoff_edition}});
+      return new Promise(resolve => { releaseDetail = () => resolve(json({ticket:{...ticket, handoff_edition}})); });
+    }
+    if (url === '/api/tickets/status') return new Promise(resolve => {
+      completeUpdate = () => {
+        if (success) ticket.status = 'in_progress';
+        resolve(success ? json({ticket}) : json({detail:'保存失败'}, 500));
+      };
+    });
+  }});
+  await settle();
+  const saved = e.startTicketBtn.emit('click');
+  await settle();
+  releaseDetail();
+  await settle();
+  completeUpdate();
+  await saved;
+  assert.equal(calls.filter(call => call.url === '/api/tickets/T001').length, 2);
+  assert.match(e.detailPane.textContent, /转人工时的版本.*CSV 工具 · 专业版/);
+  if (!success) assert.match(e.ticketActionStatus.textContent, /保存失败/);
 });

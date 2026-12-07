@@ -31,6 +31,12 @@ func newTestWriter(t *testing.T) (*Writer, *sql.DB) {
 	t.Cleanup(func() { conn.Close() })
 
 	schema := []string{
+		`CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL)`,
+		`CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT)`,
+		`CREATE TABLE answer_context (message_id TEXT PRIMARY KEY, edition_id TEXT)`,
+		`CREATE TABLE chat_handoffs (ticket_id TEXT, conversation_id TEXT, message_id TEXT, created_at REAL)`,
+		`CREATE TABLE catalog_products (id TEXT PRIMARY KEY, name TEXT)`,
+		`CREATE TABLE catalog_editions (id TEXT PRIMARY KEY, product_id TEXT, name TEXT)`,
 		`CREATE TABLE ticket_number_counter (id INTEGER PRIMARY KEY, last_number BIGINT NOT NULL)`,
 		`CREATE TABLE tried_steps (user_id TEXT NOT NULL, step TEXT NOT NULL, at REAL NOT NULL)`,
 		`CREATE TABLE tickets (

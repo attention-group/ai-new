@@ -1,7 +1,8 @@
 import pytest
 
 from backend import database
-from backend.models import KnowledgeDoc, Order, Ticket
+from backend.models import Conversation, KnowledgeDoc, Message, Order, Ticket
+from backend.models.answer_feedback import AnswerContext, ChatHandoff
 from backend.services import ingest, knowledge, product_access
 from backend.tests.test_api_contracts import _headers, api_client
 
@@ -56,6 +57,7 @@ def test_draft_preview_and_publish_follow_same_edition_scope(editions):
     client, headers = editions
     root = "/api/knowledge/support/drafts"
     draft = client.post(root, headers=headers, json={"ticket_id": "T-edition"}).json()["draft"]
+    assert draft["edition_ids"] == []
     path = root + "/" + draft["id"]
     edit = client.put(path, headers=headers, json={
         "title": "CSV export", "content": "Enable CSV export permission.", "source": "User manual",
@@ -72,6 +74,35 @@ def test_draft_preview_and_publish_follow_same_edition_scope(editions):
     published = client.post(path + "/publish", headers=headers, json={"revision": revision})
     assert published.status_code == 200, published.text
     assert [item["id"] for item in product_access.answer("u-customer", "CSV export", "").sources] == [draft["id"]]
+
+
+def test_draft_starts_with_the_linked_answer_edition_and_preserves_reviewed_edits(editions):
+    client, headers = editions
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="review-conv", user_id="u-customer", created_at=1, updated_at=5))
+        db.flush()
+        for message_id, role, at in (("origin-q", "user", 1), ("origin-a", "assistant", 2),
+                                     ("latest-q", "user", 3), ("latest-a", "assistant", 4)):
+            db.add(Message(id=message_id, conversation_id="review-conv", role=role, content="CSV export", at=at))
+        db.flush()
+        db.add_all([
+            AnswerContext(message_id="origin-a", question_message_id="origin-q", sources="[]", tried_step="", edition_id="csv-pro"),
+            AnswerContext(message_id="latest-a", question_message_id="latest-q", sources="[]", tried_step="", edition_id="csv-basic"),
+            ChatHandoff(conversation_id="review-conv", request_key="original", message_id="origin-a", ticket_id="T-edition", created_at=5),
+        ])
+    root = "/api/knowledge/support/drafts"
+    result = client.post(root, headers=headers, json={"ticket_id": "T-edition"})
+    assert result.status_code == 200
+    draft = result.json()["draft"]
+    assert draft["status"] == "draft" and draft["edition_ids"] == ["csv-pro"]
+    assert draft["title"] == draft["content"] == draft["source"] == ""
+    edited = client.put(root + "/" + draft["id"], headers=headers, json={
+        "title": "CSV export", "content": "Confirm the export format.", "source": "Manual",
+        "revision": draft["revision"], "edition_ids": ["csv-basic"],
+    })
+    assert edited.status_code == 200
+    again = client.post(root, headers=headers, json={"ticket_id": "T-edition"})
+    assert again.json()["draft"] == edited.json()["draft"]
 
 
 def test_revised_solution_replaces_the_published_answer_only_after_ingest(editions, monkeypatch):
