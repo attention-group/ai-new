@@ -109,10 +109,10 @@ test('quick questions follow the authorized consultation product', async () => {
     return null;
   });
   await settle();
-  assert.equal(e.productQuestionsHeading.hidden,true);
+  assert.equal(e.productSuggestions.hidden,true);
   e.consultEdition.value='redis-8-4';
   await e.consultEdition.emit('change');
-  assert.equal(e.productQuestionsHeading.hidden,false);
+  assert.equal(e.productSuggestions.hidden,false);
   assert.match(e.productQuestions.textContent,/TTL/);
   await e.productQuestions.children[0].emit('click');
   const chat = calls.find(request=>request.url==='/api/chat');
