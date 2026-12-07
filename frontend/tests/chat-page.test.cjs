@@ -1172,8 +1172,8 @@ test('customer ticket messages reuse retry IDs, preserve drafts and mark staff r
   assert.deepEqual(writes[1], writes[0]);
   ticket.status = 'resolved';
   await e.refreshTicketDetail.emit('click');
-  assert.equal(e.ticketCompose.hidden, true);
-  assert.match(e.ticketDetail.textContent, /工单已结束/);
+  assert.equal(e.ticketCompose.hidden, false);
+  assert.match(e.sendTicketMessage.textContent, /重新打开工单并发送/);
 });
 
 test('Chinese IME confirmation stays in the chat draft and subsequent Enter sends', async () => {
@@ -1205,4 +1205,69 @@ test('customer can open authorized sources and gets a scoped error for unavailab
   await e.closeSource.emit('click');
   await second.emit('click');
   assert.match(e.sourceContent.textContent, /无权访问/);
+});
+
+test('customer can reopen a resolved ticket with a message even when the first response is lost', async () => {
+  const ticket = {id:'T-41', description:'导出失败', status:'resolved', replies:[]};
+  const {elements:e, calls} = page((url, options) => {
+    if (url === '/api/tickets') return json({tickets:[ticket], total:1, pages:1});
+    if (url === '/api/tickets/T-41') return json({ticket:{...ticket, reply_timeline:{items:ticket.replies}}});
+    if (url === '/api/tickets/T-41/messages') {
+      if (ticket.status === 'resolved') {
+        ticket.status = 'open';
+        ticket.replies.push({source:'customer', content:JSON.parse(options.body).content});
+        return json({}, 503);
+      }
+      return json({saved:true});
+    }
+  });
+  await e.openMyTickets.emit('click');
+  await e.ticketList.children[0].children[1].emit('click');
+  assert.equal(e.ticketCompose.hidden, false);
+  assert.match(e.sendTicketMessage.textContent, /重新打开/);
+  e.ticketMessage.value = '导出仍然失败';
+  await e.ticketMessage.emit('input');
+  await e.ticketCompose.emit('submit');
+  await e.refreshTicketDetail.emit('click');
+  assert.equal(e.sendTicketMessage.textContent, '重试发送留言');
+  await e.ticketCompose.emit('submit');
+  const writes = calls.filter(call => call.url.endsWith('/messages')).map(call => JSON.parse(call.body));
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].reopen, true);
+  assert.deepEqual(writes[1], writes[0]);
+  assert.match(e.ticketMessageStatus.textContent, /工单已重新打开/);
+  assert.match(e.ticketDetail.querySelector('.ticket-reply.customer').textContent, /导出仍然失败/);
+  ticket.status = 'closed';
+  await e.refreshTicketDetail.emit('click');
+  assert.equal(e.ticketCompose.hidden, true);
+});
+
+test('a rejected normal reply can be resubmitted to reopen with the same text', async () => {
+  const ticket = {id:'T-42', description:'导出失败', status:'open'};
+  let report;
+  const {elements:e, calls} = page((url, options) => {
+    if (url === '/api/tickets') return json({tickets:[ticket], total:1, pages:1});
+    if (url === '/api/tickets/T-42') return json({ticket:{...ticket}});
+    if (url === '/api/tickets/T-42/messages') {
+      report = JSON.parse(options.body);
+      if (!report.reopen) {
+        ticket.status = 'resolved';
+        return json({error:'当前工单状态下无法留言', error_code:'TICKET_REPLY_CLOSED'}, 409);
+      }
+      ticket.status = 'open';
+      return json({saved:true});
+    }
+  });
+  await e.openMyTickets.emit('click');
+  await e.ticketList.children[0].children[1].emit('click');
+  e.ticketMessage.value = '导出仍然失败';
+  await e.ticketMessage.emit('input');
+  await e.ticketCompose.emit('submit');
+  assert.match(e.sendTicketMessage.textContent, /重新打开/);
+  assert.equal(e.ticketMessage.value, '导出仍然失败');
+  await e.ticketCompose.emit('submit');
+  const writes = calls.filter(call => call.url.endsWith('/messages')).map(call => JSON.parse(call.body));
+  assert.equal(report.reopen, true);
+  assert.notEqual(writes[0].request_id, writes[1].request_id);
+  assert.equal(writes[0].content, writes[1].content);
 });

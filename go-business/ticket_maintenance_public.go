@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -36,8 +37,17 @@ func publicCustomerTicketMessage(conn *sql.DB) http.HandlerFunc {
 			writeTicketInputError(w, "工单号或留言内容不合法")
 			return
 		}
-		err := ticketWriter.CustomerReply(r.Context(), id, user.ID, requestID, content)
+		var reopen *bool
+		if raw, present := fields["reopen"]; present {
+			if json.Unmarshal(raw, &reopen) != nil || reopen == nil {
+				writeTicketInputError(w, "reopen 必须为布尔值")
+				return
+			}
+		}
+		err := ticketWriter.CustomerReply(r.Context(), id, user.ID, requestID, content, reopen != nil && *reopen)
 		switch {
+		case errors.Is(err, tickets.ErrCustomerReopenState):
+			writeSessionError(w, http.StatusConflict, "TICKET_REOPEN_STATE", err.Error())
 		case errors.Is(err, tickets.ErrCustomerReplyClosed):
 			writeSessionError(w, http.StatusConflict, "TICKET_REPLY_CLOSED", err.Error())
 		case errors.Is(err, tickets.ErrCustomerReplyConflict):

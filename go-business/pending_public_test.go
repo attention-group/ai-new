@@ -179,6 +179,44 @@ func TestPublicTicketAuthorization(t *testing.T) {
 		t.Fatalf("unexpected stored message: %s (%v)", stored, err)
 	}
 
+	if _, err := ticketWriter.UpdateStatus(t.Context(), "T1", "resolved"); err != nil {
+		t.Fatal(err)
+	}
+	reopenBody := `{"content":"导出仍然失败","request_id":"reopen-1","reopen":true}`
+	for _, tc := range []struct {
+		id, token, body string
+		status          int
+	}{
+		{"T1", "", reopenBody, 401},
+		{"T1", sign("u2", "admin"), reopenBody, 403},
+		{"T2", "legacy", reopenBody, 404},
+		{"T1", "legacy", `{"content":"导出仍然失败","request_id":"reopen-1","reopen":"true"}`, 422},
+		{"T1", "legacy", `{"content":"导出仍然失败","request_id":"reopen-1"}`, 409},
+		{"T1", "legacy", reopenBody, 200},
+		{"T1", "legacy", reopenBody, 200},
+		{"T1", "legacy", `{"content":"导出仍然失败","request_id":"reopen-1"}`, 409},
+		{"T1", "legacy", `{"content":"重复打开","request_id":"reopen-2","reopen":true}`, 409},
+	} {
+		request := httptest.NewRequest("POST", "/public/api/tickets/"+tc.id+"/messages", strings.NewReader(tc.body))
+		request.Header.Set("Authorization", "Bearer "+tc.token)
+		response := httptest.NewRecorder()
+		messages.ServeHTTP(response, request)
+		if response.Code != tc.status {
+			t.Fatalf("reopen %s: got %d, want %d: %s", tc.body, response.Code, tc.status, response.Body)
+		}
+	}
+	var status string
+	if err := conn.QueryRow("SELECT status, replies FROM tickets WHERE id = 'T1'").Scan(&status, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(stored), &replies); err != nil || status != "open" || len(replies) != 2 ||
+		replies[0]["content"] != "补充信息" || replies[1]["content"] != "导出仍然失败" || replies[1]["source"] != "customer" {
+		t.Fatalf("unexpected reopened record: %s %s (%v)", status, stored, err)
+	}
+	if err := conn.QueryRow("SELECT COUNT(*) FROM ticket_status_logs WHERE ticket_id = 'T1' AND from_status = 'resolved' AND to_status = 'open'").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected one reopening event, got %d (%v)", count, err)
+	}
+
 	for index, tc := range []struct {
 		token, body string
 		status      int

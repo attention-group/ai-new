@@ -38,7 +38,8 @@ func Open() (*sql.DB, error) {
 		return nil, fmt.Errorf("不支持的 DB_DRIVER: %s", driver)
 	}
 	// mode=ro：物理只读，业务代码即使写错 SQL 也无法改数据
-	dsn := fmt.Sprintf("file:%s?mode=ro", databasePath())
+	// 并发读取登录状态时，等待短暂的写事务释放 SQLite 文件锁。
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", databasePath())
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败: %w", err)

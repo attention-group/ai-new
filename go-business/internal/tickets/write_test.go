@@ -483,14 +483,14 @@ func TestCustomerReplyKeepsOwnershipStateAndIdempotency(t *testing.T) {
 	writer, conn := newTestWriter(t)
 	ctx := context.Background()
 	seedTicket(t, conn, "T-CHAT", "open", `["系统旧记录"]`)
-	if err := writer.CustomerReply(ctx, "T-CHAT", "foreign", "req-1", "越权"); err == nil {
+	if err := writer.CustomerReply(ctx, "T-CHAT", "foreign", "req-1", "越权", false); err == nil {
 		t.Fatal("accepted a non-owner message")
 	}
 	const content = "第一行\n第二行"
-	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-1", content); err != nil {
+	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-1", content, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-1", "不同内容"); !errors.Is(err, ErrCustomerReplyConflict) {
+	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-1", "不同内容", false); !errors.Is(err, ErrCustomerReplyConflict) {
 		t.Fatalf("duplicate request with changed content: %v", err)
 	}
 	repo := NewRepository(conn)
@@ -509,10 +509,10 @@ func TestCustomerReplyKeepsOwnershipStateAndIdempotency(t *testing.T) {
 	if _, err := conn.Exec("UPDATE tickets SET status = 'resolved' WHERE id = 'T-CHAT'"); err != nil {
 		t.Fatal(err)
 	}
-	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-1", content); err != nil {
+	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-1", content, false); err != nil {
 		t.Fatalf("acknowledgment after resolution should still succeed: %v", err)
 	}
-	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-2", content); !errors.Is(err, ErrCustomerReplyClosed) {
+	if err := writer.CustomerReply(ctx, "T-CHAT", "u-1", "req-2", content, false); !errors.Is(err, ErrCustomerReplyClosed) {
 		t.Fatalf("new message after resolution: %v", err)
 	}
 	ticket, _, err = repo.Detail(ctx, "T-CHAT", "u-1")

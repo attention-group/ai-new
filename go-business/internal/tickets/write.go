@@ -183,7 +183,7 @@ func scanTicket(row interface{ Scan(...any) error }) (*Ticket, error) {
 	return &t, nil
 }
 
-// applyTransition 是状态机的唯一写入口：校验 → 追加说明 → 写时间线 → 改状态。
+// applyTransition 先按通用状态机校验，再记录流转。
 //
 // 校验放在最前面：非法流转时工单必须保持原样，一个字段都不能改。
 // 时间线与状态在同一事务内写入，保证「状态变了但没有留痕」不会发生。
@@ -199,6 +199,11 @@ func applyTransition(
 		return err
 	}
 
+	return writeTransition(ctx, tx, t, target, operator, reply)
+}
+
+// writeTransition persists a transition whose caller has checked the allowed state.
+func writeTransition(ctx context.Context, tx *sql.Tx, t *Ticket, target Status, operator string, reply map[string]any) error {
 	replies := t.Replies
 	if reply != nil {
 		replies = append(replies, reply)

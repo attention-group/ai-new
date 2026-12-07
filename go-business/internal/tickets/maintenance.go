@@ -10,10 +10,11 @@ import (
 
 var (
 	ErrCustomerReplyClosed   = errors.New("当前工单状态下无法留言")
+	ErrCustomerReopenState   = errors.New("仅已解决的工单可以重新打开，请刷新工单")
 	ErrCustomerReplyConflict = errors.New("这条留言已提交，请刷新工单")
 )
 
-func (w *Writer) CustomerReply(ctx context.Context, id, owner, requestID, content string) error {
+func (w *Writer) CustomerReply(ctx context.Context, id, owner, requestID, content string, reopen bool) error {
 	tx, err := db.BeginWrite(ctx, w.db)
 	if err != nil {
 		return err
@@ -32,18 +33,29 @@ func (w *Writer) CustomerReply(ctx context.Context, id, owner, requestID, conten
 	for _, item := range ticket.Replies {
 		reply, ok := item.(map[string]any)
 		if ok && reply["source"] == "customer" && reply["request_id"] == requestID {
-			if reply["content"] == content {
+			if reply["content"] == content && (reply["reopen"] == true) == reopen {
 				return nil
 			}
 			return ErrCustomerReplyConflict
 		}
 	}
-	switch Status(ticket.Status) {
+	reply := map[string]any{"replier": ticket.UserName, "content": content, "at": nowSeconds(), "source": "customer", "request_id": requestID}
+	status := Status(ticket.Status)
+	if reopen {
+		if status != StatusResolved {
+			return ErrCustomerReopenState
+		}
+		reply["reopen"] = true
+		if err := writeTransition(ctx, tx, ticket, StatusOpen, CleanOperator(ticket.UserName), reply); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	switch status {
 	case StatusOpen, StatusInProgress, StatusTransferredHuman:
 	default:
 		return ErrCustomerReplyClosed
 	}
-	reply := map[string]any{"replier": ticket.UserName, "content": content, "at": nowSeconds(), "source": "customer", "request_id": requestID}
 	if err := appendReply(ctx, tx, ticket, reply); err != nil {
 		return err
 	}

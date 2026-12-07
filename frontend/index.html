@@ -829,7 +829,7 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const message = typeof data.detail === 'string' ? data.detail : data.error;
-        throw Object.assign(new Error(message || '请求失败，请重试。'), {status: res.status});
+        throw Object.assign(new Error(message || '请求失败，请重试。'), {status: res.status, code: data.error_code});
       }
       return data;
     }
@@ -970,7 +970,9 @@
           }
           if (!firstLoad && nearBottom) ticketDetailView.scrollTop = ticketDetailView.scrollHeight;
         }
-        ticketCompose.hidden = !replyableTickets.has(ticket.status);
+        selected.reopen = ticket.status === 'resolved';
+        ticketCompose.hidden = !selected.reopen && !replyableTickets.has(ticket.status);
+        renderTicketSendAction(selected);
         refreshTicketDetail.hidden = true;
         if (document.visibilityState !== 'hidden') markTicketRead(ticket);
       } catch {
@@ -1044,8 +1046,18 @@
         note.setAttribute('role', 'status');
         ticketDetail.appendChild(confirm);
         ticketDetail.appendChild(note);
+      } else if (ticket.status === 'resolved') {
+        ticketDetail.appendChild(ticketText('p', '如果问题仍在，请补充现象并重新打开工单。', 'ticket-note'));
       } else if (!replyableTickets.has(ticket.status)) {
         ticketDetail.appendChild(ticketText('p', '工单已结束，留言记录仍可查看。', 'ticket-note'));
+      }
+    }
+
+    function renderTicketSendAction(selected) {
+      if (ticketDrafts.get(selected.id)?.requestID) {
+        sendTicketMessage.textContent = '重试发送留言';
+      } else {
+        sendTicketMessage.textContent = selected.reopen ? '重新打开工单并发送' : '发送留言';
       }
     }
 
@@ -1053,6 +1065,7 @@
       if (!activeTicket) return;
       const draft = ticketDrafts.get(activeTicket.id);
       if (draft?.value !== ticketMessage.value) ticketDrafts.set(activeTicket.id, {value: ticketMessage.value});
+      renderTicketSendAction(activeTicket);
     });
 
     ticketCompose.addEventListener('submit', async event => {
@@ -1069,20 +1082,32 @@
       const draft = ticketDrafts.get(selected.id);
       const requestID = draft?.value === value && draft.requestID ? draft.requestID :
         Array.from(window.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-      ticketDrafts.set(selected.id, {value, requestID, sending: true});
+      const reopen = draft?.requestID === requestID ? draft.reopen : selected.reopen;
+      ticketDrafts.set(selected.id, {value, requestID, reopen, sending: true});
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       ticketMessageStatus.textContent = '正在发送…';
       try {
-        await ticketRequestJSON('/api/tickets/' + encodeURIComponent(selected.id) + '/messages', {content, request_id: requestID});
+        await ticketRequestJSON('/api/tickets/' + encodeURIComponent(selected.id) + '/messages', {
+          content, request_id: requestID, ...(reopen ? {reopen: true} : {}),
+        });
         if (ticketDrafts.get(selected.id)?.requestID === requestID) ticketDrafts.delete(selected.id);
         if (activeTicket?.id !== selected.id) return;
         ticketMessage.value = '';
-        ticketMessageStatus.textContent = '留言已发送。';
+        renderTicketSendAction(selected);
+        ticketMessageStatus.textContent = reopen ? '工单已重新打开，留言已发送。' : '留言已发送。';
         await refreshOpenTicket();
         if (activeTicket?.id === selected.id) ticketDetailView.scrollTop = ticketDetailView.scrollHeight;
       } catch (error) {
-        if (ticketDrafts.get(selected.id)?.requestID === requestID) ticketDrafts.get(selected.id).sending = false;
+        const pending = ticketDrafts.get(selected.id);
+        if (pending?.requestID === requestID) {
+          if (error.code === 'TICKET_REPLY_CLOSED' || error.code === 'TICKET_REOPEN_STATE') {
+            ticketDrafts.set(selected.id, {value});
+          } else {
+            pending.sending = false;
+          }
+        }
         if (activeTicket?.id === selected.id) {
+          renderTicketSendAction(selected);
           ticketMessageStatus.textContent = loginRequired ? '登录已失效，请关闭工单后重新登录。'
             : error.status === 409 ? error.message : '发送结果未确认，可重试。';
           if (error.status === 409) await refreshOpenTicket();
