@@ -229,6 +229,7 @@ class FollowUpContext:
     question: str
     primary_source: str
     seen: set[str]
+    seen_procedures: dict[str, set[str]]
     code: re.Pattern[str] | None
     step: int | None
     procedure_id: str
@@ -251,6 +252,7 @@ def _follow_up_context(
         .order_by(Message.at.desc(), Message.id.desc()).limit(32)
     )
     seen: set[str] = set()
+    seen_procedures: dict[str, set[str]] = {}
     primary_source = ""
     code = None
     previous_step = None
@@ -260,6 +262,9 @@ def _follow_up_context(
         if prior_edition != edition_id or not content or not content.strip():
             break
         references = _history_sources(sources)
+        for source in references:
+            saved = source.get("procedure_id")
+            seen_procedures.setdefault(source["id"], set()).add(saved if isinstance(saved, str) else "")
         prior = _match_follow_up(content)
         if not primary_source and prior and prior["retry"]:
             retry_since_step = True
@@ -281,7 +286,8 @@ def _follow_up_context(
             continue
         # 最近的独立问题即使没有命中，也已开启新的排查主题。
         if references:
-            return FollowUpContext(content.strip()[:600], primary_source, seen, code, previous_step, procedure_id)
+            return FollowUpContext(content.strip()[:600], primary_source, seen, seen_procedures,
+                                   code, previous_step, procedure_id)
         break
     return None
 
@@ -568,6 +574,64 @@ def _relevant_passage(content: str, terms: set[str], code: re.Pattern[str] | Non
     return section, chunk
 
 
+_ERROR_TOPIC_NOISE = re.compile(
+    r"请问|怎么(?:办|做|处理|解决|操作)?|如何(?:处理|解决|操作)?|错误(?:代码|码)?|报错了?|故障|排查"
+    r"|\b(?:error|code|troubleshooting|the|to|for|and|a|in|of|how|do|i|fix|handle|resolve|please|when|with)\b"
+)
+
+
+def _error_topic_terms(text: str, code: re.Pattern[str]) -> set[str]:
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return _passage_terms(_ERROR_TOPIC_NOISE.sub(" ", code.sub(" ", text)))
+
+
+def _procedure_actions(text: str) -> set[str]:
+    lines = unicodedata.normalize("NFKC", text).casefold().splitlines()
+    return {
+        action for index in _primary_steps(lines)
+        if (action := _STEP_LINE.sub("", lines[index], count=1).strip(" \t:.-、。"))
+    }
+
+
+def _unseen_error_procedure(
+    corpus: list[dict], context: FollowUpContext, code: re.Pattern[str],
+) -> tuple[dict, str, str] | None:
+    question_terms = _error_topic_terms(context.question, code)
+    for doc in corpus:
+        visited = context.seen_procedures.get(doc["id"])
+        if not visited or "" in visited:
+            continue
+        sections, exact = _passage_sections(doc["content"].strip(), code)
+        if not exact:
+            continue
+        shown_actions = set()
+        shared_topics = None
+        unseen = []
+        for section in sections:
+            heading = section.splitlines()[0]
+            if _procedure_id(section) in visited:
+                shown_actions.update(_procedure_actions(section))
+                topics = _error_topic_terms(heading, code)
+                shared_topics = topics if shared_topics is None else shared_topics & topics
+            else:
+                unseen.append((section, heading))
+        if not shared_topics:
+            continue
+        for section, heading in unseen:
+            topics = _error_topic_terms(heading, code)
+            if not (_contains_code(heading, code) and shared_topics & topics and question_terms <= topics):
+                continue
+            if len(_section_headings(section)) != 1:
+                continue
+            # Keep the heading and any conditions before the first complete instruction.
+            text = section.strip()
+            clipped = len(text) > _EXCERPT_LENGTH
+            excerpt = text[:_EXCERPT_LENGTH].rpartition("\n")[0] if clipped else text
+            if _procedure_actions(excerpt) - shown_actions:
+                return doc, section, excerpt + ("…" if clipped else "")
+    return None
+
+
 def _cited_procedure(content: str, context: FollowUpContext, code: re.Pattern[str] | None) -> str:
     if not context.procedure_id:
         return _relevant_passage(content, _passage_terms(context.question), code)[0]
@@ -653,11 +717,17 @@ def _answer(
                  and (section := _cited_procedure(doc["content"], context, code))
                  and (step := _numbered_step(section, requested_step))}
         corpus = [doc for doc in corpus if doc["id"] in steps]
-    if retry and context:
-        corpus = [doc for doc in corpus if doc["id"] not in context.seen]
-
+    candidates = [doc for doc in corpus if doc["id"] not in context.seen] if retry and context else corpus
     query = f"{context.question}\n{question}" if context else question
-    hits, mode = _search_evidence(query, corpus, code)
+    terms = _passage_terms(query)
+    hits, mode = _search_evidence(query, candidates, code)
+    alternative = None
+    if not hits and retry and context and code:
+        next_procedure = _unseen_error_procedure(corpus, context, code)
+        if next_procedure:
+            doc, section, excerpt = next_procedure
+            alternative = section, excerpt
+            hits, mode = [doc], "keyword"
     if not hits:
         if requested_step:
             if follow_up and not follow_up["ordinal"]:
@@ -672,12 +742,14 @@ def _answer(
         return stop("no_evidence", "当前版本的资料里没有找到可引用的解法。您可以补充具体报错，或提交人工工单。", True,
                     authorized_edition=authorized_edition)
     registry = citations.SourceRegistry()
-    terms = _passage_terms(query)
     blocks = []
     source_sections = {}
     for hit in hits:
         registry.register(hit)
-        section, excerpt = steps[hit["id"]] if requested_step else _relevant_passage(hit["content"], terms, code)
+        if requested_step:
+            section, excerpt = steps[hit["id"]]
+        else:
+            section, excerpt = alternative or _relevant_passage(hit["content"], terms, code)
         source_sections[hit["id"]] = _procedure_id(section)
         blocks.append(f"《{hit['title']}》\n{excerpt}")
     if requested_step:

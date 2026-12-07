@@ -220,6 +220,64 @@ def test_unresolved_follow_up_only_returns_unseen_sources_then_offers_handoff(sc
     assert "报错" in exhausted["reply"] and "已尝试" in exhausted["reply"]
 
 
+@pytest.mark.parametrize("path", ["reply", "stream"])
+def test_retry_can_use_an_unseen_procedure_for_the_same_error_in_the_same_manual(scoped_stack, path):
+    session = "buyer-session"
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id=session, user_id="buyer", created_at=1, updated_at=10))
+        db.get(KnowledgeDoc, "allowed").content = (
+            "## E201 导出到本地目录\n1. 核对本地目录的写入权限。\n\n"
+            "## E201 导出到网络目录\n1. 检查网络共享的连接状态。\n2. 重新连接网络共享。\n\n"
+            "## E201 导出概览\n请参考检查表。\n### E202 重置\n1. 清空全部数据。\n\n"
+            "## E201 备份恢复\n1. 清除恢复队列。\n\n"
+            "## E201 导出本地补充\n1. 核对本地目录的写入权限。\n" + "操作说明。" * 120
+            + "\n2. 重新运行任务。\n\n"
+            "## E201 导出到云目录\n" + "部署限制。" * 120 + "\n1. 检查连接。\n\n"
+            "## E202 导出\n1. 清空所有导出任务。"
+        )
+
+    question = "导出报错 E201 怎么处理"
+    first = _ask_scoped(scoped_stack, path, question, conversation=session)
+    assert "核对本地目录" in first["reply"]
+    assert "检查网络共享" not in first["reply"]
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, session, 2, question, "a-pro", first["sources"])
+
+    retry = _ask_scoped(scoped_stack, path, "还是不行", conversation=session)
+    assert [source["id"] for source in retry["sources"]] == ["allowed"]
+    assert "检查网络共享" in retry["reply"]
+    assert "核对本地目录" not in retry["reply"] and "清空所有导出任务" not in retry["reply"]
+    assert not retry["suggest_ticket"]
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, session, 4, "还是不行", "a-pro", retry["sources"])
+
+    next_step = _ask_scoped(scoped_stack, path, "第二步怎么做", conversation=session)
+    assert "重新连接网络共享" in next_step["reply"]
+    assert next_step["sources"][0]["procedure_id"] == retry["sources"][0]["procedure_id"]
+
+    exhausted = _ask_scoped(scoped_stack, path, "还是不行", conversation=session)
+    assert not exhausted["sources"] and exhausted["suggest_ticket"]
+    assert exhausted["trace"][0]["reason"] == "no_new_evidence"
+
+
+def test_same_error_retry_preserves_a_format_explicitly_named_by_the_customer(scoped_stack):
+    session = "buyer-session"
+    question = "CSV export error code E201"
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id=session, user_id="buyer", created_at=1, updated_at=10))
+        db.get(KnowledgeDoc, "allowed").content = (
+            "## E201 export\n1. Check export permissions.\n\n"
+            "## E201 PDF export\n1. Delete the PDF cache."
+        )
+    first = _ask_scoped(scoped_stack, "reply", question, conversation=session)
+    assert "Check export permissions" in first["reply"]
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, session, 2, question, "a-pro", first["sources"])
+
+    retry = _ask_scoped(scoped_stack, "reply", "还是不行", conversation=session)
+    assert not retry["sources"] and retry["suggest_ticket"]
+
+
 def test_standalone_error_code_uses_direct_retrieval(scoped_stack):
     with database.SessionLocal() as db, db.begin():
         db.add(KnowledgeDoc(id="error-403", title="403", kind="faq", keywords=["403"], content="检查访问权限"))
