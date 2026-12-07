@@ -39,6 +39,7 @@ def test_upload_preview_dedup_and_customer_visibility(editions, file):
                               params={**params, "edition_id": edition, "q": "CSV export"})
         assert preview.status_code == 200, preview.text
         assert preview.json()["matched"] == matched
+        assert "reply" not in preview.json()
     with database.SessionLocal() as db:
         assert db.query(KnowledgeDoc).count() == 0
     saved = client.post(path, headers=headers, params=params, **data)
@@ -205,3 +206,42 @@ def test_recovery_keeps_the_original_editions(editions, monkeypatch):
     response = client.post("/api/knowledge/ingest/recover/" + fingerprint, headers=headers)
     assert response.status_code == 200, response.text
     assert product_access.answer("u-customer", "CSV export", "").sources[0]["id"] == response.json()["knowledge_id"]
+
+
+def test_draft_preview_shows_the_same_passage_as_the_customer_after_publication(editions):
+    client, headers = editions
+    root = "/api/knowledge/support/drafts"
+    draft = client.post(root, headers=headers, json={"ticket_id": "T-edition"}).json()["draft"]
+    path = f"{root}/{draft['id']}"
+    saved = client.put(path, headers=headers, json={
+        "title": "CSV 导出故障", "source": "测试手册", "revision": draft["revision"], "edition_ids": ["csv-pro"],
+        "content": "# 背景\n" + "常规产品介绍。" * 110 + "\n\n## 报错 E751\n检查目录权限，然后重新导出。",
+    })
+    assert saved.status_code == 200, saved.text
+    revision = saved.json()["draft"]["revision"]
+    question = "CSV 导出报错 E751"
+
+    def preview(query, edition="csv-pro"):
+        response = client.post(path + "/verify", headers=headers, json={
+            "revision": revision, "query": query, "edition_id": edition,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    result = preview(question)
+    assert result["matched"] and "检查目录权限" in result["reply"]
+    assert "常规产品介绍" not in result["reply"]
+    assert not result["suggest_ticket"]
+    assert not product_access.answer("u-customer", question, "csv-pro").sources
+
+    other = preview(question, "csv-basic")
+    assert not other["matched"] and other["suggest_ticket"]
+    assert "检查目录权限" not in other["reply"]
+    follow_up = preview("第二步怎么做")
+    assert not follow_up["matched"] and follow_up["reply"] == product_access.answer("u-customer", "第二步怎么做", "csv-pro").reply
+
+    published = client.post(path + "/publish", headers=headers, json={"revision": revision})
+    assert published.status_code == 200, published.text
+    live = product_access.answer("u-customer", question, "csv-pro")
+    assert live.reply == result["reply"] and live.suggest_ticket == result["suggest_ticket"]
+    assert [source["id"] for source in live.sources] == [item["id"] for item in result["items"]]

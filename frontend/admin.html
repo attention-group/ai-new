@@ -187,6 +187,7 @@
     .support-list { display: grid; gap: 8px; }
     .support-list summary { cursor: pointer; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
     .support-list .c-body { margin: 8px 0; overflow-wrap: anywhere; }
+    #verifyReply { overflow-wrap: anywhere; }
     .support-list .c-title { margin-top: 12px; }
     .support-split { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(0, 3fr); align-items: start; gap: 16px; }
     .support-editor { display: grid; gap: 12px; }
@@ -354,6 +355,10 @@
               <label>检索验证问题<input id="verifyQuery" maxlength="500" required></label>
               <div class="support-toolbar"><button type="submit" class="btn btn-ghost" id="verifyDraft">验证检索</button></div>
               <p class="support-note support-status" id="verifyStatus" role="status"></p>
+              <div id="verifyAnswer" hidden>
+                <p class="c-title">客户看到的首轮回答</p>
+                <p class="c-body" id="verifyReply"></p>
+              </div>
               <ol class="support-note" id="verifyItems"></ol>
             </form>
           </div>

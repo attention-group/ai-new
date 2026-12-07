@@ -211,7 +211,7 @@ def verify(draft_id: str, query: str, revision: int | None = None, edition_id: s
         if edition_id is not None and edition_id not in (draft.edition_ids or []):
             candidate = None
     if edition_id is not None:
-        result = product_access.preview_edition(query, edition_id, document_id, candidate, replaces=replaces)
+        result = product_access.preview_answer(query, edition_id, document_id, candidate, replaces=replaces)
     else:
         result = None
     if result is None:

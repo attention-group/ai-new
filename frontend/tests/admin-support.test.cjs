@@ -172,7 +172,9 @@ test('a published solution can be revised with the existing editor and reviewed 
       draft = {...draft, ...JSON.parse(options.body), revision:5};
       return json({draft});
     }
-    if (url === base + '/drafts/D1/verify') return json({preview:true, matched:true, items:[{title:'CSV 导出'}]});
+    if (url === base + '/drafts/D1/verify') return json({
+      preview:true, matched:true, items:[{title:'CSV 导出'}], reply:'《CSV 导出》\n核对目标目录的写入权限。',
+    });
     if (url === base + '/drafts/D1/publish') {
       draft = {...draft, status:'published', revision:6, knowledge_id:'K2'};
       return json({draft});
@@ -195,6 +197,9 @@ test('a published solution can be revised with the existing editor and reviewed 
   e.verifyQuery.value = '如何导出 CSV？';
   await e.verifyDraftForm.emit('submit');
   assert.match(e.verifyStatus.textContent, /预览检索已命中/);
+  assert.equal(e.verifyAnswer.hidden, false);
+  assert.equal(e.verifyReply.textContent, '《CSV 导出》\n核对目标目录的写入权限。');
+  assert.equal(e.verifyItems.textContent, '');
   await e.publishDraft.emit('click');
   assert.equal(calls.some(call => call.url.endsWith('/publish')), false);
   e.publishReviewed.checked = true;
@@ -285,10 +290,12 @@ test('changing a verification query clears the result and discards the previous 
   assert.match(e.verifyStatus.textContent, /正在检索/);
   e.verifyQuery.value = '新问题';
   await e.verifyQuery.emit('input');
-  release(json({preview:true,matched:true,items:[{title:'旧结果'}]}));
+  release(json({preview:true,matched:true,items:[{title:'旧结果'}],reply:'旧回答'}));
   await verify;
   assert.equal(e.verifyStatus.textContent, '');
   assert.equal(e.verifyItems.textContent, '');
+  assert.equal(e.verifyReply.textContent, '');
+  assert.equal(e.verifyAnswer.hidden, true);
 });
 
 test('staff queue combines filters and pagination and displays customer messages separately', async () => {

@@ -18,6 +18,8 @@
 
 发布使用现有入库租约和恢复记录，资料完整入库后才对问答可见。发布响应超时后，后台会重新读取该草稿的实际状态。若显示「发布处理中」，可从同一草稿继续发布。编辑和发布携带当前修订号，多个管理员同时处理时，过期操作会收到冲突提示。
 
+「预览客户所购版本」会按所选版本和当前检索设置显示首轮回答，包括实际引用的原文片段或转人工提示。发布前，只有此次预览可以检索这份候选草稿。
+
 ## 接口
 
 所有接口都通过 Go 网关。评价和转人工需要登录，知识审核与反馈列表限管理员。
@@ -34,7 +36,7 @@
 | `PUT /api/knowledge/support/drafts/{id}` | 传 `revision`、`title`、`content`、`source` 保存草稿。 |
 | `POST /api/knowledge/support/drafts/{id}/revise` | 传 `revision`，从已发布或已下架记录打开修订草稿。 |
 | `POST /api/knowledge/support/drafts/{id}/publish` 或 `/withdraw` | 传 `revision`，返回状态更新后的 `{draft}`。 |
-| `POST /api/knowledge/support/drafts/{id}/verify` | 传 `query`，可带当前 `revision`。检索前后会核对版本，版本变化时返回 409。返回 `{preview, matched, knowledge_id, items}`，供审核员核对命中的知识资料。 |
+| `POST /api/knowledge/support/drafts/{id}/verify` | 传 `query`，可带当前 `revision`。检索前后会核对版本，版本变化时返回 409。传 `edition_id` 时，结果还包含首轮回答 `reply` 和是否建议转人工 `suggest_ticket`。 |
 
 ## 评估口径
 

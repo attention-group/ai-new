@@ -35,6 +35,19 @@ class ProductReply:
         }
 
 
+@dataclass(frozen=True)
+class _PreviewEvidence:
+    candidate: dict | None
+    replaces: str | None
+
+    def apply(self, corpus: list[dict]) -> list[dict]:
+        docs = [doc for doc in corpus if doc["id"] != self.replaces]
+        if self.candidate:
+            docs = [doc for doc in docs if doc["id"] != self.candidate["id"]]
+            docs.append(self.candidate)
+        return sorted(docs, key=lambda doc: doc["id"])
+
+
 def purchased_editions(db, user_id: str, now: float):
     return db.execute(
         select(catalog_editions.c.id, catalog_editions.c.name, catalog_products.c.name.label("product"))
@@ -99,29 +112,47 @@ def _requests_handoff(question: str) -> bool:
     return any(term in question for term in ("转人工", "人工客服", "联系客服"))
 
 
+def _catalog_edition(db, edition_id: str):
+    edition = db.execute(
+        select(catalog_editions.c.id, catalog_editions.c.name, catalog_products.c.name.label("product"))
+        .select_from(catalog_editions.join(catalog_products)).where(catalog_editions.c.id == edition_id)
+    ).mappings().one_or_none()
+    if edition is None:
+        raise ValueError("版本不存在，请刷新产品目录")
+    return edition
+
+
 def preview_edition(
     query: str, edition_id: str, document_id: str, candidate: dict | None = None, *, replaces: str | None = None,
 ) -> dict:
-    """模拟持有指定版本的客户，临时加入尚未发布的资料。"""
+    """预览上传资料的检索命中情况。"""
     with database.SessionLocal() as db:
-        edition = db.execute(
-            select(catalog_editions.c.id, catalog_editions.c.name, catalog_products.c.name.label("product"))
-            .select_from(catalog_editions.join(catalog_products)).where(catalog_editions.c.id == edition_id)
-        ).mappings().one_or_none()
-        if edition is None:
-            raise ValueError("版本不存在，请刷新产品目录")
+        edition = _catalog_edition(db, edition_id)
         outside = _out_of_scope(db, query, edition)
         handoff = not outside and _requests_handoff(query)
         corpus = [] if outside or handoff else _edition_corpus(db, edition_id)
-    if replaces:
-        corpus = [doc for doc in corpus if doc["id"] != replaces]
-    if candidate and not (outside or handoff):
-        corpus = sorted([doc for doc in corpus if doc["id"] != document_id] + [candidate], key=lambda doc: doc["id"])
+    if not (outside or handoff):
+        corpus = _PreviewEvidence(candidate, replaces).apply(corpus)
     hits, mode = _search_evidence(query, corpus, _error_code(query))
     return {
         "edition_id": edition_id, "outside_edition": outside, "handoff_requested": handoff, "retrieval_mode": mode,
         "matched": any(hit["id"] == document_id for hit in hits), "knowledge_id": document_id,
         "items": [{"id": hit["id"], "title": hit["title"]} for hit in hits],
+    }
+
+
+def preview_answer(
+    query: str, edition_id: str, document_id: str, candidate: dict | None = None, *, replaces: str | None = None,
+) -> dict:
+    """模拟持有指定版本的客户，临时加入尚未发布的资料。"""
+    result = _answer("", query, edition_id, "", preview=_PreviewEvidence(candidate, replaces))
+    reason = result.trace[0].get("reason")
+    return {
+        "edition_id": edition_id, "outside_edition": reason == "outside_edition",
+        "handoff_requested": reason == "handoff_requested", "retrieval_mode": result.retrieval_mode,
+        "matched": any(source["id"] == document_id for source in result.sources), "knowledge_id": document_id,
+        "items": [{"id": source["id"], "title": source["title"]} for source in result.sources],
+        "reply": result.reply, "suggest_ticket": result.suggest_ticket,
     }
 
 
@@ -460,18 +491,27 @@ def _numbered_step(content: str, ordinal: int) -> str:
 
 
 def answer(user_id: str, question: str, edition_id: str, conversation_id: str = "") -> ProductReply:
+    return _answer(user_id, question, edition_id, conversation_id)
+
+
+def _answer(
+    user_id: str, question: str, edition_id: str, conversation_id: str, *, preview: _PreviewEvidence | None = None,
+) -> ProductReply:
     def stop(reason, message, handoff=False, *, authorized_edition=""):
         return ProductReply(message, [], handoff, [{"kind": "stopped", "reason": reason}], edition_id=authorized_edition)
 
     if user_id == "anonymous":
         return stop("login_required", "请登录后查询已购产品。")
     with database.SessionLocal() as db:
-        purchased = purchased_editions(db, user_id, time.time())
-        if not purchased:
-            return stop("no_entitlement", "当前账号没有处于服务期内的已授权产品。", True)
-        if not edition_id and len(purchased) > 1:
-            return stop("select_edition", "请先在对话顶部选择要咨询的产品和版本。")
-        selected = next((item for item in purchased if item["id"] == edition_id), None) if edition_id else purchased[0]
+        if preview:
+            selected = _catalog_edition(db, edition_id)
+        else:
+            purchased = purchased_editions(db, user_id, time.time())
+            if not purchased:
+                return stop("no_entitlement", "当前账号没有处于服务期内的已授权产品。", True)
+            if not edition_id and len(purchased) > 1:
+                return stop("select_edition", "请先在对话顶部选择要咨询的产品和版本。")
+            selected = next((item for item in purchased if item["id"] == edition_id), None) if edition_id else purchased[0]
         if selected is None or _out_of_scope(db, question, selected):
             return stop("outside_edition", "我只能回答服务期内、当前所选产品与版本的问题。请核对问题或切换已购产品。")
         authorized_edition = selected["id"]
@@ -497,6 +537,8 @@ def answer(user_id: str, question: str, edition_id: str, conversation_id: str = 
                     return stop("first_documented_step", "上一条引用的是第 1 步。你可以问“这一步怎么做”，或描述你卡住的位置。",
                                 authorized_edition=authorized_edition)
         corpus = _edition_corpus(db, authorized_edition)
+        if preview:
+            corpus = preview.apply(corpus)
 
     code = _error_code(question) or (context.code if context else None)
     steps = {}

@@ -188,6 +188,8 @@ function createSupportReview({request, selectView, openTicket, formatTime}) {
   function clearVerification() {
     ++verifyRequest;
     node('verifyStatus').textContent = '';
+    node('verifyAnswer').hidden = true;
+    node('verifyReply').textContent = '';
     node('verifyItems').replaceChildren();
   }
 
@@ -308,11 +310,11 @@ function createSupportReview({request, selectView, openTicket, formatTime}) {
     event.preventDefault();
     const query = node('verifyQuery').value.trim();
     if (!query || node('verifyDraft').disabled || node('verifyDraftForm').hidden) return;
-    const sequence = ++verifyRequest;
+    clearVerification();
+    const sequence = verifyRequest;
     const draftID = currentDraft.id;
     const status = node('verifyStatus');
     status.textContent = '正在检索…';
-    node('verifyItems').replaceChildren();
     try {
       const result = await request(base + '/drafts/' + encodeURIComponent(draftID) + '/verify', {
         method: 'POST', data: {query, revision: currentDraft.revision, edition_id: node('verifyEdition').value},
@@ -320,9 +322,14 @@ function createSupportReview({request, selectView, openTicket, formatTime}) {
       if (sequence !== verifyRequest) return;
       const context = result.preview ? '预览检索' : '当前知识库';
       status.textContent = result.outside_edition ? '该版本客户会收到范围提示。' :
-        result.handoff_requested ? '此问题会进入人工客服流程。' :
-        context + (result.matched ? '已命中这条知识' : '未命中这条知识');
-      node('verifyItems').replaceChildren(...result.items.map(item => element('li', item.title || item.id)));
+        result.handoff_requested ? '客户会看到转人工提示。' :
+        context + (result.matched ? '已命中这条知识' : '未命中这条知识') + (result.suggest_ticket ? '，建议转人工' : '');
+      if (result.reply) {
+        node('verifyReply').textContent = result.reply;
+        node('verifyAnswer').hidden = false;
+      } else {
+        node('verifyItems').replaceChildren(...result.items.map(item => element('li', item.title || item.id)));
+      }
     } catch (error) {
       if (sequence === verifyRequest) status.textContent = error.message;
     }
