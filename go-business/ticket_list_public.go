@@ -24,6 +24,17 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 		if user.IsAdmin {
 			filter.UserID = ""
 		}
+		if q.Has("awaiting_reply") {
+			if !user.IsAdmin {
+				writeSessionError(w, 403, "TICKET_QUEUE_FORBIDDEN", "仅客服可以查看待回复队列")
+				return
+			}
+			if q.Get("awaiting_reply") != "1" {
+				writeSessionError(w, 422, "TICKET_INVALID_WAITING_FILTER", "待回复筛选参数必须为 1")
+				return
+			}
+			filter.AwaitingReply = true
+		}
 		if q.Has("conversation_id") {
 			filter.ConversationID = q.Get("conversation_id")
 			if filter.ConversationID == "" || len(filter.ConversationID) > 64 {
@@ -73,6 +84,9 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 			writeSessionError(w, 422, "TICKET_INVALID_ORDER", "排序只支持创建时间或最近客户留言")
 			return
 		}
+		if filter.AwaitingReply {
+			filter.Direction = "waiting_since"
+		}
 		keyword := q.Get("keyword")
 		if !q.Has("keyword") {
 			keyword = q.Get("q")
@@ -90,6 +104,9 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 		}
 		pages := (total + filter.Size - 1) / filter.Size
 		var conditions []string
+		if filter.AwaitingReply {
+			conditions = append(conditions, "待客服回复")
+		}
 		var effectiveKeyword any
 		if len(filter.Statuses) > 0 {
 			conditions = append(conditions, "状态 "+strings.Join(filter.Statuses, "/"))

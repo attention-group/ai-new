@@ -164,15 +164,16 @@ func (w *Writer) loadForWrite(ctx context.Context, tx *sql.Tx, id string) (*Tick
 	return scanTicket(tx.QueryRowContext(ctx, db.LockRows(w.db, ticketSelect+" WHERE id = ?"), id))
 }
 
-const ticketSelect = `SELECT id, dedup_key, user_id, user_name, description, tried_steps, evidence, status, created_at, replies FROM tickets`
+const ticketColumns = `id, dedup_key, user_id, user_name, description, tried_steps, evidence, status, created_at, replies`
+const ticketSelect = `SELECT ` + ticketColumns + ` FROM tickets`
 
-func scanTicket(row interface{ Scan(...any) error }) (*Ticket, error) {
+func scanTicket(row interface{ Scan(...any) error }, additional ...any) (*Ticket, error) {
 	var t Ticket
 	var rawReplies any
-	if err := row.Scan(
+	if err := row.Scan(append([]any{
 		&t.ID, &t.DedupKey, &t.UserID, &t.UserName, &t.Description,
 		&t.TriedSteps, &t.Evidence, &t.Status, &t.CreatedAt, &rawReplies,
-	); err != nil {
+	}, additional...)...); err != nil {
 		// 原样上抛 sql.ErrNoRows，由调用方判断「不存在」还是真正的查询失败
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, sql.ErrNoRows
