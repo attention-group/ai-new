@@ -3,9 +3,10 @@ const assert = require('node:assert/strict');
 const {KnowledgeIngest} = require('../knowledge-ingest.js');
 const input = () => ({title:'  导出说明  ', content:' 正文 ', kind:'manual', keywords:'导出, CSV，导出\n权限'});
 function setup(request) {
-  const statuses=[],busy=[],saved=[];
-  const form=new KnowledgeIngest({request,onStatus:x=>statuses.push(x),onBusy:x=>busy.push(x),onSaved:x=>saved.push(x)});
-  return {form,statuses,busy,saved};
+  const statuses=[],busy=[],saved=[],batches=[];
+  const form=new KnowledgeIngest({request,onStatus:x=>statuses.push(x),onBusy:x=>busy.push(x),onSaved:x=>saved.push(x),
+    onBatch: entries=>batches.push(entries.map(entry=>entry.status))});
+  return {form,statuses,busy,saved,batches};
 }
 test('normalizes text and keywords and sends one JSON request', async()=>{
   let call; const result={knowledge_id:'k1',created:true,chunks:2};
@@ -52,10 +53,10 @@ test('uploads PDF or Markdown as a binary body with file metadata', async () => 
   }
 });
 
-test('batch sends chapters in order, preserves scope, and reports a partial failure', async () => {
+test('batch continues after a failure and retries only failed files with their original scope', async () => {
   const files = ['chapter-1.md', 'chapter-2.md', 'chapter-3.md'].map(name => ({name, size: 100}));
   const requests = [];
-  const {form, saved, statuses, busy} = setup(async (path, options) => {
+  const {form, saved, statuses, busy, batches} = setup(async (path, options) => {
     requests.push(options.body.name);
     const params = new URL(path, 'http://localhost').searchParams;
     assert.equal(params.get('title'), '');
@@ -64,8 +65,36 @@ test('batch sends chapters in order, preserves scope, and reports a partial fail
     return {created: true, chunks: 1, knowledge_id: 'first'};
   });
   await form.submit({...input(), files, editionIDs: ['postgresql-17']});
-  assert.deepEqual(requests, ['chapter-1.md', 'chapter-2.md']);
+  assert.deepEqual(requests, ['chapter-1.md', 'chapter-2.md', 'chapter-3.md']);
   assert.deepEqual(busy, [true, false]);
-  assert.match(statuses.at(-1), /1\/3 份，在 chapter-2\.md 处停止/);
+  assert.match(statuses.at(-1), /2\/3 份，1 份未成功/);
+  assert.deepEqual(batches.at(-1), ['created', 'failed', 'created']);
   assert.equal(saved[0].knowledge_id, 'first');
+  await form.retryBatch();
+  assert.deepEqual(requests, ['chapter-1.md', 'chapter-2.md', 'chapter-3.md', 'chapter-2.md']);
+  assert.deepEqual(batches.at(-1), ['created', 'created', 'created']);
+  assert.match(statuses.at(-1), /3\/3 份/);
+});
+
+test('an invalid file is reported individually and is never retried', async () => {
+  const requests = [];
+  const {form, batches} = setup(async (path, options) => {
+    requests.push(options.body.name);
+    return {created: false, knowledge_id: 'old'};
+  });
+  await form.submit({...input(), files: [{name:'wrong.zip', size:10}, {name:'valid.md', size:10}]});
+  await form.retryBatch();
+  assert.deepEqual(requests, ['valid.md']);
+  assert.deepEqual(batches.at(-1), ['invalid', 'existing']);
+});
+
+test('batch stops sending new files once the session is rejected', async () => {
+  const requests = [];
+  const {form, batches} = setup(async (path, options) => {
+    requests.push(options.body.name);
+    throw Object.assign(new Error('登录失效'), {status:401});
+  });
+  await form.submit({...input(), files: [{name:'one.md', size:10}, {name:'two.md', size:10}]});
+  assert.deepEqual(requests, ['one.md']);
+  assert.deepEqual(batches.at(-1), ['failed', 'pending']);
 });

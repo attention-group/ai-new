@@ -50,6 +50,13 @@
       </fieldset></form>
       <p id="ingestStatus" role="status" aria-live="polite">提交后保留输入，方便核对或修改；不会自动重复提交。</p>
       <button id="viewSaved" type="button" hidden>查看入库原文</button>
+      <section id="ingestBatch" aria-labelledby="ingestBatchHeading" hidden>
+        <div class="actions">
+          <h3 id="ingestBatchHeading">批量入库结果</h3>
+          <button id="retryIngestBatch" type="button" hidden>按原设置重试失败文件</button>
+        </div>
+        <ul id="ingestBatchRows"></ul>
+      </section>
     </section>
     <section class="panel tool-panel" id="recoveryPanel" aria-labelledby="recoveryHeading" hidden>
       <h2 id="recoveryHeading">恢复未完成入库</h2>
