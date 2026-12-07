@@ -119,6 +119,25 @@ test('quick questions follow the authorized consultation product', async () => {
   assert.equal(JSON.parse(chat.body).edition_id,'redis-8-4');
 });
 
+test('rate limits keep a draft and a manual retry reuses the original request ID', async () => {
+  let posts = 0;
+  const {elements: e, calls} = page(url => {
+    if (url !== '/api/chat') return null;
+    return ++posts === 1 ? json({detail:'当前请求过多。'}, 429) : json({reply:'已回答'});
+  });
+  await settle();
+  e.msgInput.value = '需要保留的问题';
+  await e.sendBtn.emit('click');
+  assert.equal(e.msgInput.value, '需要保留的问题');
+  assert.equal(e.uncertainQuestions.hidden, true);
+  assert.match(e.connectionStatus.textContent, /当前请求过多/);
+  await e.chatLog.querySelector('.retry-chat').emit('click');
+  const sends = calls.filter(call => call.url === '/api/chat').map(call => JSON.parse(call.body));
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].request_id, sends[1].request_id);
+  assert.match(e.chatLog.textContent, /已回答/);
+});
+
 test('new replies can be rated without replacing the rendered transcript', async () => {
   const {elements: e, calls} = page((url, options) => {
     if (url === '/api/chat') return json({reply:'建议', message_id:'answer-1', sources:[], trace:[]});
@@ -978,7 +997,9 @@ test('creating and switching conversations isolates history, drafts and newly se
   e.msgInput.value = '第二条会话的新问题';
   await e.sendBtn.emit('click');
   const sent = calls.find(call => call.url === '/api/chat');
-  assert.deepEqual(JSON.parse(sent.body), {message: '第二条会话的新问题', conversation_id: 'second'});
+  const {request_id, ...sentMessage} = JSON.parse(sent.body);
+  assert.match(request_id, /^[a-f0-9-]+$/);
+  assert.deepEqual(sentMessage, {message: '第二条会话的新问题', conversation_id: 'second'});
   await e.conversationList.children[1].emit('click');
   assert.match(e.chatLog.textContent, /第一条会话原文/);
   assert.doesNotMatch(e.chatLog.textContent, /第二条会话的新问题/);

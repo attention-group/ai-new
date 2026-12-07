@@ -1,4 +1,4 @@
-from sqlalchemy import Index, String, Text
+from sqlalchemy import JSON, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.database import Base, DB_TIMESTAMP
@@ -21,6 +21,19 @@ class Conversation(Base):
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+
+
+class ChatTurnRequest(Base):
+    __tablename__ = "chat_turn_requests"
+    __table_args__ = (Index("ix_chat_turn_requests_active", "conversation_id", "lease_until"),)
+
+    user_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner: Mapped[str] = mapped_column(String(32), nullable=False)
+    lease_until: Mapped[float] = mapped_column(DB_TIMESTAMP, nullable=False)
+    response: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
 
 class ConversationCreationLock(Base):
