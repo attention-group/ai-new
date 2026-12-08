@@ -330,6 +330,23 @@ test('staff queue combines filters and pagination and displays customer messages
   assert.equal(filters.get('page'), '1');
 });
 
+test('staff can request the waiting queue from page one and read waiting time', async () => {
+  const ticket = {id:'T2', status:'open', user_name:'客户', created_at:1, waiting_since:Date.now() / 1000 - 600};
+  const {elements:e, calls} = page({handle: url => {
+    if (url.startsWith('/api/tickets?')) return json({tickets:[ticket], page:1, total:1, pages:1});
+    if (url === '/api/tickets/T2') return json({ticket});
+  }});
+  await settle();
+  e.queueStatus.value = 'open';
+  e.queueAwaiting.checked = true;
+  await e.queueAwaiting.emit('change');
+  const url = new URL(calls.filter(call => call.url.startsWith('/api/tickets?')).at(-1).url, 'https://test.invalid');
+  assert.equal(url.searchParams.get('awaiting_reply'), '1');
+  assert.equal(url.searchParams.get('status'), 'open');
+  assert.equal(url.searchParams.get('page'), '1');
+  assert.match(e.ticketList.textContent, /等待 10 分钟/);
+});
+
 test('staff see the linked edition after opening and updating a ticket', async () => {
   const ticket = {id:'T001', status:'open', description:'导出失败', user_name:'客户', created_at:1};
   const handoff_edition = {id:'csv-pro', product:'CSV <工具>', name:'专业版'};

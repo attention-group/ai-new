@@ -275,3 +275,28 @@ func TestTicketQueueSortsAndLinksOnlyTheSelectedConversation(t *testing.T) {
 		t.Fatalf("unexpected second page: %v, %v", items, err)
 	}
 }
+
+func TestTicketQueueAwaitsFirstUnansweredCustomerMessage(t *testing.T) {
+	repo, conn := newTestRepo(t)
+	insertTicket(t, conn, "new", "u1", "open", 5, `["旧系统提示",{"replier":"system","content":"已分配","at":8}]`)
+	insertTicket(t, conn, "reopened", "u2", "in_progress", 4, `[{"source":"human","at":6},
+		{"source":"customer","at":9},{"source":"system","at":10},{"source":"customer","at":20}]`)
+	insertTicket(t, conn, "at-tie", "u2", "transferred_human", 6, `[{"source":"human","at":12},{"source":"customer","at":12}]`)
+	insertTicket(t, conn, "responded", "u1", "open", 7, `[{"source":"customer","at":10},{"replier":"王客服","content":"您好","at":10}]`)
+	insertTicket(t, conn, "resolved", "u1", "resolved", 8, `[{"source":"customer","at":11}]`)
+	insertTicket(t, conn, "unconfirmed", "u1", "pending_confirm", 9, `[]`)
+	filter := ListFilter{AwaitingReply: true, Page: 1, Size: 2}
+	items, total, err := repo.Page(t.Context(), filter)
+	if err != nil || total != 3 || len(items) != 2 {
+		t.Fatalf("unexpected queue: %v total=%d err=%v", items, total, err)
+	}
+	if items[0]["id"] != "new" || items[0]["waiting_since"] != float64(5) ||
+		items[1]["id"] != "reopened" || items[1]["waiting_since"] != float64(9) {
+		t.Fatalf("unexpected first page: %v", items)
+	}
+	filter.Page = 2
+	items, _, err = repo.Page(t.Context(), filter)
+	if err != nil || len(items) != 1 || items[0]["id"] != "at-tie" || items[0]["waiting_since"] != float64(12) {
+		t.Fatalf("unexpected second page: %v err=%v", items, err)
+	}
+}

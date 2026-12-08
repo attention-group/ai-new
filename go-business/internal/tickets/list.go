@@ -8,11 +8,11 @@ import (
 )
 
 type ListFilter struct {
-	ConversationID             string
-	UserID, Keyword, Direction string
-	Statuses                   []string
-	Page, Size                 int
-	IncludeHandoffs            bool
+	ConversationID                 string
+	UserID, Keyword, Direction     string
+	Statuses                       []string
+	Page, Size                     int
+	IncludeHandoffs, AwaitingReply bool
 }
 
 func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]any, int, error) {
@@ -44,8 +44,15 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 	}
 	defer tx.Rollback()
 
+	countQuery := "SELECT COUNT(*) FROM tickets" + where
+	listQuery := ticketSelect + where
+	if filter.AwaitingReply {
+		queue := r.waitingQueue(where)
+		countQuery = queue + " SELECT COUNT(*) FROM waiting"
+		listQuery = queue + " SELECT " + ticketColumns + ", waiting_since FROM waiting"
+	}
 	var total int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tickets"+where, args...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	if total == 0 || filter.Page-1 > (total-1)/filter.Size {
@@ -67,18 +74,30 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 		}
 		order = "COALESCE((" + latest + "), 0) DESC, " + order
 	}
-	rows, err := tx.QueryContext(ctx, ticketSelect+where+" ORDER BY "+order+" LIMIT ? OFFSET ?",
+	if filter.AwaitingReply {
+		order = "waiting_since ASC, id ASC"
+	}
+	rows, err := tx.QueryContext(ctx, listQuery+" ORDER BY "+order+" LIMIT ? OFFSET ?",
 		append(args, filter.Size, (filter.Page-1)*filter.Size)...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		ticket, err := scanTicket(rows)
+		var waitingSince sql.NullFloat64
+		var additional []any
+		if filter.AwaitingReply {
+			additional = append(additional, &waitingSince)
+		}
+		ticket, err := scanTicket(rows, additional...)
 		if err != nil {
 			return nil, 0, err
 		}
-		result = append(result, ticket.payload())
+		item := ticket.payload()
+		if waitingSince.Valid {
+			item["waiting_since"] = waitingSince.Float64
+		}
+		result = append(result, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
@@ -92,6 +111,39 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 		}
 	}
 	return result, total, nil
+}
+
+func (r *Repository) waitingQueue(where string) string {
+	fields := `CAST(reply.key AS INTEGER) + 1 AS reply_position,
+		json_extract(value, '$.source') AS source,
+		COALESCE(json_extract(value, '$.replier'), json_extract(value, '$.author'), json_extract(value, '$.operator'),
+			json_extract(value, '$.user_name'), json_extract(value, '$.name'), '') AS replier,
+		CAST(COALESCE(json_extract(value, '$.at'), json_extract(value, '$.time'), json_extract(value, '$.created_at'),
+			json_extract(value, '$.timestamp')) AS REAL) AS reply_at`
+	// Non-object array entries are historical system notes. They do not count as replies.
+	from := `candidates JOIN json_each(CASE WHEN json_valid(candidates.replies) THEN candidates.replies ELSE '[]' END) reply ON reply.type = 'object'`
+	if db.IsMySQL(r.db) {
+		fields = `reply.reply_position, reply.source, COALESCE(reply.replier,reply.author,reply.operator_name,reply.user_name,reply.name,'') AS replier,
+			COALESCE(reply.reply_at,reply.reply_time,reply.created,reply.reply_timestamp) AS reply_at`
+		from = `candidates JOIN JSON_TABLE(COALESCE(candidates.replies, JSON_ARRAY()), '$[*]' COLUMNS (
+			reply_position FOR ORDINALITY, source VARCHAR(16) PATH '$.source' NULL ON ERROR,
+			replier VARCHAR(255) PATH '$.replier' NULL ON ERROR, author VARCHAR(255) PATH '$.author' NULL ON ERROR,
+			operator_name VARCHAR(255) PATH '$.operator' NULL ON ERROR, user_name VARCHAR(255) PATH '$.user_name' NULL ON ERROR,
+			name VARCHAR(255) PATH '$.name' NULL ON ERROR, reply_at DOUBLE PATH '$.at' NULL ON ERROR,
+			reply_time DOUBLE PATH '$.time' NULL ON ERROR, created DOUBLE PATH '$.created_at' NULL ON ERROR,
+			reply_timestamp DOUBLE PATH '$.timestamp' NULL ON ERROR)) reply ON TRUE`
+	}
+	return `WITH candidates AS (SELECT * FROM tickets` + where + ` AND status IN ('open','in_progress','transferred_human')),
+		entries AS (SELECT candidates.id, ` + fields + ` FROM ` + from + `),
+		staff AS (SELECT id, MAX(reply_position) AS last_position FROM entries
+			WHERE source = 'human' OR (COALESCE(source, '') NOT IN ('human','customer','system')
+			AND TRIM(replier) NOT IN ('', '` + systemReplier + `')) GROUP BY id),
+		unanswered AS (SELECT entries.id, MIN(CASE WHEN reply_at > 0 THEN reply_at END) AS since FROM entries
+			JOIN staff ON staff.id = entries.id AND entries.reply_position > staff.last_position
+			WHERE source = 'customer' GROUP BY entries.id),
+		waiting AS (SELECT candidates.*, COALESCE(unanswered.since, candidates.created_at) AS waiting_since FROM candidates
+			LEFT JOIN staff ON staff.id = candidates.id LEFT JOIN unanswered ON unanswered.id = candidates.id
+			WHERE staff.id IS NULL OR unanswered.id IS NOT NULL)`
 }
 
 func addHandoffMessages(ctx context.Context, tx *sql.Tx, conversationID string, items []map[string]any) error {

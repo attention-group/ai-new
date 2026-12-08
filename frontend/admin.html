@@ -100,6 +100,8 @@
     .ticket-queue { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--surface); }
     .ticket-queue-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 12px; font-size: 12px; }
     .ticket-queue-tools select { padding: 6px; border: 1px solid var(--border); border-radius: 7px; background: white; color: var(--text); }
+    .queue-check { display: inline-flex; align-items: center; gap: 5px; }
+    .ti-waiting { display: block; color: #87521b; font-size: 12px; font-weight: 650; }
     .ticket-queue-pages { justify-content: space-between; border-top: 1px solid var(--border); }
     .ticket-queue-pages button { padding: 5px 9px; }
     .ticket-queue-pages button:disabled { opacity: .45; cursor: default; }
@@ -279,7 +281,8 @@
               <option value="pending_confirm">待确认</option>
               <option value="resolved,closed">已结束</option>
             </select>
-            <label for="queueOrder">排序</label>
+            <label class="queue-check"><input type="checkbox" id="queueAwaiting"> 待客服回复</label>
+            <label for="queueOrder" id="queueOrderLabel">排序</label>
             <select id="queueOrder">
               <option value="customer_reply_desc">最近客户留言优先</option>
               <option value="desc">最新提交优先</option>
@@ -387,6 +390,7 @@
     let queuePage = 1;
     const queueStatus = document.getElementById('queueStatus');
     const queueOrder = document.getElementById('queueOrder');
+    const queueAwaiting = document.getElementById('queueAwaiting');
     const queuePrev = document.getElementById('queuePrev');
     const queueNext = document.getElementById('queueNext');
     const replyDrafts = new Map();
@@ -458,7 +462,9 @@
 
     async function loadTickets(page = 1, resetSelection = false) {
       const load = ++queueLoad;
-      const params = new URLSearchParams({page, page_size: 20, order: queueOrder.value || 'customer_reply_desc'});
+      const params = new URLSearchParams({page, page_size: 20});
+      if (queueAwaiting.checked) params.set('awaiting_reply', '1');
+      else params.set('order', queueOrder.value || 'customer_reply_desc');
       if (queueStatus.value) params.set('status', queueStatus.value);
       const data = await adminRequest('/api/tickets?' + params);
       if (load !== queueLoad || view !== 'tickets' || !authorized) return;
@@ -496,6 +502,10 @@
       }
     }
     for (const control of [queueStatus, queueOrder]) control.addEventListener('change', () => changeQueue(1));
+    queueAwaiting.addEventListener('change', () => {
+      queueOrder.hidden = document.getElementById('queueOrderLabel').hidden = queueAwaiting.checked;
+      return changeQueue(1);
+    });
     queuePrev.addEventListener('click', () => changeQueue(queuePage - 1));
     queueNext.addEventListener('click', () => changeQueue(queuePage + 1));
 
@@ -506,6 +516,14 @@
 
     function latestCustomerMessage(ticket) {
       return (ticket.replies || []).reduce((latest, reply) => reply?.source === 'customer' ? Math.max(latest, Number(reply.at) || 0) : latest, 0);
+    }
+
+    function waitingLabel(since) {
+      if (!Number.isFinite(since) || since <= 0) return '';
+      const minutes = Math.max(0, Math.floor((Date.now() / 1000 - since) / 60));
+      if (minutes >= 1440) return `等待 ${Math.floor(minutes / 1440)} 天 ${Math.floor(minutes % 1440 / 60)} 小时`;
+      if (minutes >= 60) return `等待 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+      return minutes ? `等待 ${minutes} 分钟` : '等待不足 1 分钟';
     }
 
     function renderList() {
@@ -529,7 +547,8 @@
             <span class="status ${escapeHtml(t.status)}">${escapeHtml(STATUS_TEXT[t.status] || t.status)}</span>
           </span>
           <span class="ti-desc">${escapeHtml(t.description)}</span>
-          <span class="ti-meta${latest ? ' customer-reply' : ''}">${latest ? '客户留言 · ' + formatTime(latest) : '提交 · ' + formatTime(t.created_at)}</span>`;
+          <span class="ti-meta${latest ? ' customer-reply' : ''}">${latest ? '客户留言 · ' + formatTime(latest) : '提交 · ' + formatTime(t.created_at)}</span>
+          ${t.waiting_since ? `<span class="ti-waiting" title="${formatTime(t.waiting_since)}">${waitingLabel(t.waiting_since)}</span>` : ''}`;
         item.addEventListener('click', () => selectTicket(t.id));
         list.appendChild(item);
       });
@@ -642,7 +661,7 @@
         if (currentId === id && view === 'tickets') {
           renderDetail({...ticket, handoff_edition: ticket.handoff_edition ?? previous.handoff_edition});
         }
-        await loadTickets(queuePage);
+        await loadTickets(queuePage, Boolean(queueAwaiting.checked));
       } catch (error) {
         errorMessage = error.message;
         status.textContent = errorMessage;
