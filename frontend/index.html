@@ -1406,7 +1406,10 @@
     function updateControls(busy) {
       document.getElementById('consultEdition').disabled = busy || loginRequired;
       sendBtn.disabled = busy || loginRequired || creatingConversation || loadingConversations;
-      createConversationButton.disabled = recovery.sending || loginRequired || creatingConversation || loadingConversations;
+      const handoffSending = Boolean(activeHandoff?.sending);
+      conversationSelect.disabled = handoffSending;
+      for (const choice of conversationList.children) choice.disabled = handoffSending;
+      createConversationButton.disabled = handoffSending || recovery.sending || loginRequired || creatingConversation || loadingConversations;
       openHandoffButton.disabled = recovery.sending || loginRequired || creatingConversation || loadingConversations;
       if (activeHandoff) confirmHandoff.disabled = openHandoffButton.disabled || activeHandoff.sending;
       syncBtn.disabled = busy || loginRequired;
@@ -1540,6 +1543,7 @@
       handoffIncludeRecent.disabled = true;
       confirmHandoff.disabled = closeHandoffButton.disabled = handoffDescription.disabled = true;
       handoffStatus.textContent = '正在提交工单…';
+      updateControls(recovery.sending || recovery.syncing);
       try {
         if (!handoff.conversationID && !conversationID) {
           creatingConversation = true;
@@ -1580,8 +1584,8 @@
           handoff.sending = false;
           handoffIncludeRecent.disabled = !handoff.messageID;
           closeHandoffButton.disabled = handoffDescription.disabled = false;
-          updateControls(recovery.sending || recovery.syncing);
         }
+        updateControls(recovery.sending || recovery.syncing);
       }
     });
 
@@ -1593,6 +1597,7 @@
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'conv conversation-choice' + (item.id === conversationID ? ' active' : '');
+        button.disabled = Boolean(activeHandoff?.sending);
         button.textContent = label;
         button.setAttribute('aria-current', item.id === conversationID ? 'true' : 'false');
         button.addEventListener('click', () => switchConversation(item.id));
@@ -1630,7 +1635,7 @@
     }
 
     function switchConversation(id) {
-      if (!canUseSession() || recovery.sending || creatingConversation || id === conversationID) {
+      if (!canUseSession() || activeHandoff?.sending || recovery.sending || creatingConversation || id === conversationID) {
         conversationSelect.value = conversationID;
         return;
       }
@@ -1660,7 +1665,7 @@
 
     conversationSelect.addEventListener('change', () => switchConversation(conversationSelect.value));
     createConversationButton.addEventListener('click', async () => {
-      if (!canUseSession() || recovery.sending || creatingConversation || loadingConversations) return;
+      if (!canUseSession() || activeHandoff?.sending || recovery.sending || creatingConversation || loadingConversations) return;
       creatingConversation = true;
       updateControls(true);
       try {
