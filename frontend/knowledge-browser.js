@@ -164,7 +164,7 @@ if (typeof document !== 'undefined') {
         browser.closeDetail();
         byId('status').textContent = '登录已失效，请重新登录后加载资料。';
         byId('loginLink').hidden = false;
-        throw new Error('登录已失效或没有管理员权限，请重新登录。');
+        throw Object.assign(new Error('登录已失效或没有管理员权限，请重新登录。'), {status: response.status});
       }
       if (response.status === 409) throw new Error('相同资料正在处理或租约已失效，请稍后核对并重试。');
       const recovering = path.startsWith('/api/knowledge/ingest/recover/');
@@ -312,6 +312,9 @@ if (typeof document !== 'undefined') {
     return {title: byId('ingestTitle').value, content: byId('ingestContent').value, editionIDs,
       kind: byId('ingestKind').value, keywords: byId('ingestKeywords').value, files: Array.from(byId('ingestFile').files || [])};
   }
+  const batchPanel = byId('ingestBatch');
+  const retryBatch = byId('retryIngestBatch');
+  const batchLabels = {pending:'待提交', working:'正在处理', created:'已入库', existing:'资料已存在', invalid:'文件不符合要求', failed:'处理失败'};
   const ingest = new KnowledgeIngest({request,
     onPreview: result => {
       if (!authorized) return;
@@ -326,6 +329,35 @@ if (typeof document !== 'undefined') {
       byId('ingestFields').disabled = !authorized || busy;
       if (busy) { savedId = null; byId('viewSaved').hidden = true; }
     },
+    onBatch: entries => {
+      batchPanel.hidden = !authorized || !entries.length;
+      retryBatch.hidden = !entries.some(entry => entry.status === 'failed');
+      retryBatch.disabled = !authorized || ingest.busy;
+      byId('ingestBatchRows').replaceChildren();
+      if (!authorized) return;
+      for (const entry of entries) {
+        const row = document.createElement('li');
+        const file = document.createElement('strong');
+        file.className = 'batch-file';
+        file.textContent = entry.file.name;
+        const state = document.createElement('span');
+        state.textContent = batchLabels[entry.status] + (entry.error ? ` · ${entry.error}` : '');
+        row.append(file, state);
+        if (entry.result || entry.status === 'failed') {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = entry.result ? '查看原文' : '重试此文件';
+          button.disabled = ingest.busy;
+          button.addEventListener('click', () => {
+            if (!authorized || ingest.busy) return;
+            if (entry.result) return showSource(entry.result.knowledge_id, button);
+            return ingest.retryBatch(entry);
+          });
+          row.append(button);
+        }
+        byId('ingestBatchRows').append(row);
+      }
+    },
     onSaved: data => {
       if (!authorized) return;
       savedId = data.knowledge_id; byId('viewSaved').hidden = false;
@@ -333,6 +365,7 @@ if (typeof document !== 'undefined') {
       void loadLibrary();
     },
   });
+  retryBatch.addEventListener('click', () => { if (authorized) return ingest.retryBatch(); });
   byId('ingestForm').addEventListener('submit', event => {
     event.preventDefault();
     if (authorized) ingest.submit(ingestInput());

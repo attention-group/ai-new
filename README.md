@@ -131,7 +131,7 @@ flowchart LR
 
 管理后台的知识库支持 UTF-8 `.md` / `.markdown` 和 PDF。PDF 先通过 Poppler 提取文字层，再对缺少可用文字的页面用 Tesseract 识别简体中文和英文。入库保存提取后的正文并沿用分块、去重和恢复流程。
 
-单个文件最多 8 MiB，PDF 最多 20 页，提取结果最多 10 万字符。整本手册可按章节转为 Markdown，然后一次选择多个文件批量入库。批量使用文件名作为资料标题，并对所有选中文件使用相同的适用版本。页面逐份提交并报告进度，遇到失败会停在对应文件。Docker 后端镜像包含 Poppler、Tesseract 和中英文语言包。源码启动需要将对应工具装在 `PATH`，并为 Tesseract 安装 `chi_sim` 与 `eng` 语言数据。使用 Nginx 时将文件上传和预览路径（`/api/knowledge/ingest/file`、`/api/knowledge/ingest/file/preview`）的 `client_max_body_size` 设为至少 `8m`。
+单个文件最多 8 MiB，PDF 最多 20 页，提取结果最多 10 万字符。整本手册可按章节转为 Markdown，然后一次选择多个文件批量入库。批量使用文件名作为资料标题，并对所有选中文件使用相同的适用版本。页面逐份提交并显示各文件的结果，可在当前页面按原设置重试失败文件。Docker 后端镜像包含 Poppler、Tesseract 和中英文语言包。源码启动需要将对应工具装在 `PATH`，并为 Tesseract 安装 `chi_sim` 与 `eng` 语言数据。使用 Nginx 时将文件上传和预览路径（`/api/knowledge/ingest/file`、`/api/knowledge/ingest/file/preview`）的 `client_max_body_size` 设为至少 `8m`。
 
 ## PostgreSQL 和 Redis 官方资料
 
