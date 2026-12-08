@@ -272,6 +272,13 @@ function createSupportReview({request, selectView, openTicket, formatTime}) {
     }
   }
 
+  function matchesDraftSave(draft, submitted) {
+    return draft.id === currentDraft.id && draft.status === 'draft' &&
+      ['title', 'content', 'source'].every(key => draft[key] === submitted[key]) &&
+      JSON.stringify([...(draft.edition_ids || [])].sort()) ===
+        JSON.stringify([...(submitted.edition_ids || currentDraft.edition_ids || [])].sort());
+  }
+
   async function writeDraft(operation, data, successMessage) {
     if (draftBusy || !currentDraft) return;
     draftBusy = true;
@@ -289,11 +296,18 @@ function createSupportReview({request, selectView, openTicket, formatTime}) {
       status.textContent = error.status === 409
         ? error.message + '。如有未保存的内容，请先复制，再重新选择草稿。'
         : error.message;
-      if (operation && error.status !== 401 && error.status !== 403) {
+      const saveNeedsCheck = !operation && (!error.status || error.status === 408 || error.status === 409 || error.status >= 500);
+      if (saveNeedsCheck || (operation && error.status !== 401 && error.status !== 403)) {
         try {
           const {draft} = await request(path);
           if (newerDraft(draft, currentDraft)) {
-            renderDraft(draft, draft.status === 'publishing' ? '发布已开始，可继续发布。' : '');
+            if (operation) {
+              renderDraft(draft, draft.status === 'publishing' ? '发布已开始，可继续发布。' : '');
+            } else if (matchesDraftSave(draft, data)) {
+              renderDraft(draft, successMessage);
+            } else {
+              status.textContent = '草稿版本已变化。当前修改仍保留，请先复制，再重新选择草稿。';
+            }
           }
         } catch {
           // 保留原错误提示，管理员可以稍后刷新。
