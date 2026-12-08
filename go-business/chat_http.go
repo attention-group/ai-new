@@ -127,15 +127,16 @@ func (c publicChat) handleConversation(w http.ResponseWriter, r *http.Request) {
 }
 
 type agentReply struct {
-	EditionID     string          `json:"edition_id"`
-	Reply         *string         `json:"reply"`
-	Suggest       bool            `json:"suggest_ticket"`
-	Sources       json.RawMessage `json:"sources"`
-	Trace         json.RawMessage `json:"trace"`
-	TriedStep     string          `json:"tried_step"`
-	Terminal      string          `json:"terminal"`
-	Model         string          `json:"model"`
-	RetrievalMode string          `json:"retrieval_mode"`
+	FirstContentMS *float64        `json:"-"`
+	EditionID      string          `json:"edition_id"`
+	Reply          *string         `json:"reply"`
+	Suggest        bool            `json:"suggest_ticket"`
+	Sources        json.RawMessage `json:"sources"`
+	Trace          json.RawMessage `json:"trace"`
+	TriedStep      string          `json:"tried_step"`
+	Terminal       string          `json:"terminal"`
+	Model          string          `json:"model"`
+	RetrievalMode  string          `json:"retrieval_mode"`
 }
 
 func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool) {
@@ -263,6 +264,7 @@ func (c publicChat) forwardChatStream(w http.ResponseWriter, r *http.Request, bo
 	scanner.Buffer(make([]byte, 4096), 8<<20)
 	var event, data string
 	var sources json.RawMessage
+	var firstContentMS *float64
 frames:
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -272,6 +274,15 @@ frames:
 		case strings.HasPrefix(line, "data:"):
 			data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		case line == "" && event != "":
+			if event == "delta" && firstContentMS == nil {
+				var delta struct {
+					Text string `json:"text"`
+				}
+				if json.Unmarshal([]byte(data), &delta) == nil && strings.TrimSpace(delta.Text) != "" {
+					elapsed := elapsedMilliseconds(started)
+					firstContentMS = &elapsed
+				}
+			}
 			if event == "retrieval" {
 				var retrieval struct {
 					Sources json.RawMessage `json:"sources"`
@@ -288,6 +299,7 @@ frames:
 				if json.Unmarshal([]byte(data), &result) != nil || result.Reply == nil {
 					break frames
 				}
+				result.FirstContentMS = firstContentMS
 				var fields map[string]any
 				if json.Unmarshal([]byte(data), &fields) != nil {
 					break frames

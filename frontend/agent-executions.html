@@ -1,5 +1,131 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>执行排查 · 客服后台</title><style>body{margin:0;background:#f3f7f5;color:#19302b;font:14px system-ui,sans-serif}header{padding:20px 5%;background:white;border-bottom:1px solid #dfeae4;display:flex;gap:20px}a{color:#176c5d}main{max-width:1200px;margin:32px auto;padding:0 20px}.layout{display:grid;grid-template-columns:340px 1fr;gap:16px}.panel{background:white;border:1px solid #dfeae4;border-radius:16px;padding:18px}.item{display:block;width:100%;text-align:left;background:white;border:1px solid #e0eae5;border-radius:10px;padding:12px;margin-bottom:8px;cursor:pointer}.item:hover{background:#e7f3ee}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;background:#f5f9f7;padding:14px;border-radius:10px}small{color:#687d76}h2{font-size:17px}h3{font-size:14px;margin-top:24px}@media(max-width:700px){.layout{grid-template-columns:1fr}}</style></head><body><header><a href="/admin">← 工单后台</a><strong>Agent 执行排查</strong></header><main><h1>执行记录</h1><p>查看最近 100 条回答的来源、执行过程和客户反馈。</p><label>执行状态 <select id="filterStatus"><option value="">全部</option><option value="success">成功</option><option value="error">失败</option></select></label> <label>客户反馈 <select id="filterFeedback"><option value="">全部</option><option value="helpful">满意</option><option value="unhelpful">不满意</option><option value="human">转人工</option></select></label><div id="status" role="status">加载中…</div><div class="layout"><section class="panel" id="list"></section><section class="panel" id="detail">请选择一条记录</section></div></main><script>
-const token=localStorage.getItem('token');const user=JSON.parse(localStorage.getItem('user')||'null');if(!token||!user||user.role!=='admin')location.href='/login';
-const text=(el,value)=>{el.textContent=value};function show(r){const d=document.getElementById('detail');d.replaceChildren();const title=document.createElement('h2');text(title,'执行详情 · '+r.id);d.append(title);for(const [name,value] of [['执行状态',r.status === 'success' ? '成功' : '失败 · '+(r.error_code||'未知错误')],['客户 / 会话',r.user_id+' / '+r.conversation_id],['模型 / 检索模式',(r.model||'未提供')+' / '+(r.retrieval_mode||'未提供')],['执行模式 / 耗时',r.mode+' / '+Math.round(r.duration_ms)+' ms'],['客户反馈',({helpful:'满意',unhelpful:'不满意',human:'转人工'})[r.feedback]||'暂无反馈'],['建议转人工',r.suggest_ticket?'是':'否'],['客户问题',r.question||'未保存'],['AI 回答',r.answer||'未生成回答'],['检索来源',JSON.stringify(r.sources,null,2)],['执行事件',JSON.stringify(r.events,null,2)]]){let h=document.createElement('h3');text(h,name);let p=document.createElement('pre');text(p,value);d.append(h,p)}}
-fetch('/api/admin/agent-executions',{headers:{Authorization:'Bearer '+token}}).then(async r=>{if(!r.ok)throw Error('读取失败，请确认管理员权限');return r.json()}).then(data=>{const list=document.getElementById('list');function render(){list.replaceChildren(); const items=data.items.filter(x=>(!document.getElementById('filterStatus').value||x.status===document.getElementById('filterStatus').value)&&(!document.getElementById('filterFeedback').value||x.feedback===document.getElementById('filterFeedback').value)); text(document.getElementById('status'),items.length?'':'没有匹配的记录');for(const item of items){let b=document.createElement('button');b.className='item';let t=document.createElement('strong');text(t,(item.answer||('执行失败 · '+item.error_code)).slice(0,60));let info=document.createElement('small');text(info,new Date(item.created_at*1000).toLocaleString()+' · '+(item.feedback||'无反馈'));b.append(t,document.createElement('br'),info);b.onclick=()=>show(item);list.append(b)}if(items.length)show(items[0]);else text(document.getElementById('detail'),'请选择一条记录');} document.getElementById('filterStatus').onchange=render;document.getElementById('filterFeedback').onchange=render;render()}).catch(e=>text(document.getElementById('status'),e.message));
-</script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>执行排查 · 客服后台</title>
+  <style>
+    body { margin:0; background:#f3f7f5; color:#19302b; font:14px system-ui,sans-serif; }
+    header { padding:20px 5%; background:white; border-bottom:1px solid #dfeae4; display:flex; gap:20px; }
+    a { color:#176c5d; }
+    main { max-width:1200px; margin:32px auto; padding:0 20px; }
+    .layout { display:grid; grid-template-columns:340px minmax(0,1fr); gap:16px; }
+    .panel { background:white; border:1px solid #dfeae4; border-radius:16px; padding:18px; }
+    .item { display:block; width:100%; text-align:left; background:white; border:1px solid #e0eae5; border-radius:10px; padding:12px; margin-bottom:8px; cursor:pointer; }
+    .item:hover { background:#e7f3ee; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.6; background:#f5f9f7; padding:14px; border-radius:10px; }
+    small { color:#526860; }
+    h2 { font-size:17px; }
+    h3 { font-size:14px; margin-top:24px; }
+    .filters { display:flex; flex-wrap:wrap; gap:12px; margin:12px 0; }
+    .metrics:not([hidden]) { display:flex; flex-wrap:wrap; gap:12px 28px; margin:16px 0; }
+    .metrics dd { margin:4px 0 0; font-weight:600; }
+    @media (max-width:700px) { .layout { grid-template-columns:minmax(0,1fr); } }
+  </style>
+</head>
+<body>
+  <header><a href="/admin">← 工单后台</a><strong>Agent 执行排查</strong></header>
+  <main>
+    <h1>执行记录</h1>
+    <p>查看最近 100 条执行的来源、耗时和客户反馈。</p>
+    <dl class="metrics" id="timing" hidden>
+      <div><dt>首段正文到达 Go</dt><dd id="firstTiming"></dd></div>
+      <div><dt>Agent 完成耗时</dt><dd id="totalTiming"></dd></div>
+    </dl>
+    <div class="filters">
+      <label>执行状态 <select id="filterStatus"><option value="">全部</option><option value="success">成功</option><option value="error">失败</option></select></label>
+      <label>客户反馈 <select id="filterFeedback"><option value="">全部</option><option value="helpful">满意</option><option value="unhelpful">不满意</option><option value="human">已转人工</option><option value="review">不满意或已转人工</option></select></label>
+    </div>
+    <div id="status" role="status">加载中…</div>
+    <div class="layout"><section class="panel" id="list" aria-label="执行列表"></section><section class="panel" id="detail">请选择一条记录</section></div>
+  </main>
+  <script>
+    const token = localStorage.getItem('token');
+    const user = JSON.parse(localStorage.getItem('user') || 'null');
+    const byID = id => document.getElementById(id);
+    const durations = value => Number.isFinite(value) ? `${Math.round(value)} ms` : '未记录';
+    const feedbackLabels = {helpful:'满意', unhelpful:'不满意', human:'转人工'};
+
+    function timingLabel(summary) {
+      if (!summary?.samples) return '暂无测量样本';
+      return `P50 ${durations(summary.p50_ms)} · P95 ${durations(summary.p95_ms)} · ${summary.samples} 条成功执行`;
+    }
+
+    function show(record) {
+      const detail = byID('detail');
+      const title = document.createElement('h2');
+      title.textContent = '执行详情 · ' + record.id;
+      detail.replaceChildren(title);
+      const fields = [
+        ['执行状态', record.status === 'success' ? '成功' : '失败 · ' + (record.error_code || '未知错误')],
+        ['客户 / 会话', record.user_id + ' / ' + record.conversation_id],
+        ['模型 / 检索模式', (record.model || '未提供') + ' / ' + (record.retrieval_mode || '未提供')],
+        ['执行模式', record.mode], ['首段正文到达 Go', durations(record.first_content_ms)], ['Agent 完成耗时', durations(record.duration_ms)],
+        ['客户反馈', feedbackLabels[record.feedback] || '暂无反馈'],
+        ['人工客服', record.handed_off ? '已转人工' : record.suggest_ticket ? 'AI 建议转人工' : '未转人工'],
+        ['客户问题', record.question || '未保存'], ['AI 回答', record.answer || '未生成回答'],
+        ['检索来源', JSON.stringify(record.sources, null, 2)], ['执行事件', JSON.stringify(record.events, null, 2)],
+      ];
+      for (const [label, value] of fields) {
+        const heading = document.createElement('h3');
+        const content = document.createElement('pre');
+        heading.textContent = label;
+        content.textContent = value;
+        detail.append(heading, content);
+      }
+    }
+
+    function matchesFeedback(record, selection) {
+      const handedOff = record.handed_off || record.feedback === 'human';
+      if (selection === 'review') return handedOff || record.feedback === 'unhelpful';
+      if (selection === 'human') return handedOff;
+      return !selection || record.feedback === selection;
+    }
+
+    async function loadExecutions() {
+      if (!token || user?.role !== 'admin') {
+        location.href = '/login';
+        return;
+      }
+      try {
+        const response = await fetch('/api/admin/agent-executions', {headers:{Authorization:'Bearer ' + token}});
+        if (!response.ok) throw new Error('读取失败，请确认管理员权限');
+        const data = await response.json();
+        byID('firstTiming').textContent = timingLabel(data.timing?.first_content);
+        byID('totalTiming').textContent = timingLabel(data.timing?.total);
+        byID('timing').hidden = false;
+        const list = byID('list');
+        const filterStatus = byID('filterStatus');
+        const filterFeedback = byID('filterFeedback');
+        function render() {
+          const items = data.items.filter(item => (!filterStatus.value || item.status === filterStatus.value) &&
+            matchesFeedback(item, filterFeedback.value));
+          list.replaceChildren();
+          byID('status').textContent = items.length ? '' : '没有匹配的记录';
+          for (const item of items) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'item';
+            const title = document.createElement('strong');
+            title.textContent = (item.answer || ('执行失败 · ' + item.error_code)).slice(0, 60);
+            const info = document.createElement('small');
+            info.textContent = [new Date(item.created_at * 1000).toLocaleString(), feedbackLabels[item.feedback],
+              item.handed_off ? '已转人工' : '', durations(item.duration_ms)].filter(Boolean).join(' · ');
+            button.append(title, document.createElement('br'), info);
+            button.addEventListener('click', () => show(item));
+            list.append(button);
+          }
+          if (items.length) show(items[0]);
+          else byID('detail').textContent = '请选择一条记录';
+        }
+        filterStatus.addEventListener('change', render);
+        filterFeedback.addEventListener('change', render);
+        render();
+      } catch (error) {
+        byID('status').textContent = error.message;
+      }
+    }
+    loadExecutions();
+  </script>
+</body>
+</html>

@@ -48,3 +48,35 @@
 该样例中取消 RRF 排序没有降低指标，不能据此宣称 RRF 有收益；重排改变部分顺序，MMR 将 export 题的重复格式资料换成权限资料，方面覆盖改善但 nDCG 不变。完整链路在唯一无答案题上误召回，提示仅比较可回答题会掩盖风险。样本很小、排名与分数均为合成回放，以上差异不能推广到业务语料或真实模型，也没有统计显著性含义。
 
 替换为经审核的业务问题与独立标注，接入真实模型采集回放，再比较指标，才可用于调参决策。当前 HTTP 对话仍是关键词检索；运行此工具不会启用线上混合检索或修改部署配置。
+
+## 问答回归评测
+
+「执行排查」按最近 100 条执行计算成功样本的 P50 和 P95。首段正文计时从 Go 向 Agent 发起请求开始，到收到第一个非空正文帧为止。普通响应以及直接在完成帧返回正文的响应使用完成耗时。旧执行没有首段正文样本。页面的总耗时截止到 Go 拿到完整 Agent 回答或失败结果，浏览器和数据库写入耗时在该指标之外。
+
+从「不满意或已转人工」筛选中选取代表性问题。先人工核对正确信息、清除可识别客户的信息，再为每轮填写预期。每个用例都使用新的会话，轮次顺序按原问题保留。可核对版本、必须命中的来源 ID、回答片段、无来源时的行为和转人工建议。案例来源可标为 `regression`、`negative_feedback` 或 `handoff`。样例用例格式如下。
+
+```json
+{
+  "cases": [{
+    "id": "upgrade-followup",
+    "origin": "regression",
+    "edition_id": "test-edition",
+    "turns": [
+      { "question": "升级之前怎么检查？", "expected_source_ids": ["test-manual"] },
+      { "question": "第二步用什么命令？", "expected_fragments": ["--check"] }
+    ]
+  }]
+}
+```
+
+在隔离测试环境准备有相应产品授权的测试客户，将其令牌放到 `AI_NEW_EVAL_TOKEN`，再运行真实链路回放。回放会在该测试账户下创建会话并保存对话。报告记录从客户端发起请求到首段正文和完成事件的耗时。
+
+```bash
+python -m backend.evaluation.support_answers reviewed-cases.json --base-url http://127.0.0.1:8080
+```
+
+离线方式接收按轮记录的 JSON 数组。每条观察包含 `case_id`、`turn`（从 1 开始）、`reply`、`edition_id`、`source_ids`、`suggest_ticket`，可附上 `first_content_ms` 和 `total_ms`。CLI 报告逐轮检查结果和耗时分位数，任何检查失败时退出码为 1。报告不含问题和回答正文。
+
+```bash
+python -m backend.evaluation.support_answers reviewed-cases.json --observations observations.json
+```
