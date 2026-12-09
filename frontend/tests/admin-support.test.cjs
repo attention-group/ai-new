@@ -394,3 +394,42 @@ for (const success of [true, false]) test('updating a queue snapshot restores th
   assert.match(e.detailPane.textContent, /转人工时的版本.*CSV 工具 · 专业版/);
   if (!success) assert.match(e.ticketActionStatus.textContent, /保存失败/);
 });
+
+for (const outcome of ['committed', 'conflict']) {
+  test('draft save reconciles lost response and preserves conflicting input: ' + outcome, async () => {
+    let saved = {id:'D1', ticket_id:'T001', status:'draft', title:'旧标题', content:'旧操作', source:'手册', revision:1, edition_ids:['csv-pro']};
+    const {elements:e, calls} = page({handle: (url, options) => {
+      if (url === base + '/drafts' && options.method === 'POST') return json({draft:saved});
+      if (url.startsWith(base + '/drafts?')) return json({items:[saved], total:1});
+      if (url === base + '/drafts/D1' && options.method === 'PUT') {
+        const data = JSON.parse(options.body);
+        saved = {...saved, ...data, revision:2};
+        if (outcome === 'conflict') saved.edition_ids = [];
+        throw new TypeError('连接中断');
+      }
+      if (url === base + '/drafts/D1') return json({draft:saved});
+      return null;
+    }});
+    await settle();
+    await e.draftTicketBtn.emit('click');
+    e.draftContent.value = '在设置中启用导出权限。';
+    await e.draftForm.emit('input');
+    await e.draftForm.emit('submit');
+    assert.equal(e.draftContent.value, '在设置中启用导出权限。');
+    assert.equal(e.draftEditions.children[0].selected, true);
+    assert.equal(e.publishReviewed.checked, false);
+    assert.equal(calls.filter(c => c.url === base + '/drafts/D1' && c.method === 'PUT').length, 1);
+    assert.equal(calls.filter(c => c.url === base + '/drafts/D1' && c.method === 'GET').length, 1);
+    if (outcome === 'committed') {
+      assert.match(e.draftState.textContent, /第 2 版/);
+      assert.match(e.draftStatus.textContent, /草稿已保存/);
+      assert.equal(e.saveDraft.disabled, true);
+      assert.equal(e.verifyDraft.disabled, false);
+    } else {
+      assert.match(e.draftState.textContent, /第 1 版/);
+      assert.match(e.draftStatus.textContent, /草稿版本已变化/);
+      assert.equal(e.saveDraft.disabled, false);
+      assert.equal(e.verifyDraft.disabled, true);
+    }
+  });
+}
