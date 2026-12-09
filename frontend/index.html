@@ -87,6 +87,7 @@
     .header-filters { flex: 1 1 180px; min-width: 0; max-width: 330px; margin-inline-start: auto; }
     .conversation-control { display: none; }
     .workspace-chat { grid-area: chat; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .chat-tools { display: contents; }
 
     .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; padding: 24px 22px; }
     .chat-scroll .inner { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
@@ -404,9 +405,17 @@
       .ticket-drawer { width: 100%; border-left: 0; }
     }
     @media (max-width: 720px) and (max-height: 480px) {
-      .workspace-context { padding-block: 2px; }
+      /* Limit the upper panels so the composer stays reachable as available height shrinks. */
+      .topbar { min-height: 0; max-height: 40vh; max-height: 40dvh; overflow-y: auto; }
+      .workspace-context { max-height: 16vh; max-height: 16dvh; padding-block: 2px; }
       .quick-questions:not([hidden]) { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; margin-top: 0; }
+      .chat-tools { display: block; max-height: 42%; overflow-y: auto; }
+      .chat-scroll { padding-block: 0; }
+      .chat-scroll .inner { padding-block: 8px; }
+      .composer { flex: none; padding-block: 4px max(6px, env(safe-area-inset-bottom)); }
       .composer .box { padding: 6px 9px; }
+      .composer textarea { max-height: min(120px, 20vh); max-height: min(120px, 20dvh); }
+      .composer .hint { display: none; }
     }
     @media (pointer: coarse) {
       .topbar .ticket-control, .chat-actions .ticket-control, .suggestion { min-height: 36px; }
@@ -475,33 +484,35 @@
       </aside>
 
       <div class="workspace-chat">
-        <div class="chat-actions">
-          <span id="connectionStatus" role="status" aria-live="polite">正在同步历史…</span>
-          <button class="ticket-control" id="syncHistory" type="button">同步历史</button>
-          <button class="ticket-control" id="openHandoff" type="button" aria-controls="handoffPanel" aria-expanded="false">转人工</button>
-          <button class="ticket-control" id="conversationTickets" type="button" hidden>本会话工单</button>
-          <button class="ticket-control" id="cancelHistory" type="button" hidden>取消同步</button>
-          <button class="ticket-control" id="copyUnsaved" type="button" hidden>复制未保存内容</button>
-          <a id="reloginLink" href="/login" hidden style="white-space:nowrap">重新登录</a>
-        </div>
-        <section id="handoffPanel" class="handoff-panel" aria-label="转人工工单" hidden>
-          <div id="handoffForm">
-            <label for="handoffDescription">请确认要交给客服的问题</label>
-            <p id="handoffContext">客服将通过工单回复，你可以在当前会话查看处理进度。</p>
-            <textarea id="handoffDescription" rows="2"></textarea>
-            <label id="handoffRecentLabel" hidden>
-              <input id="handoffIncludeRecent" type="checkbox"> 附上这一轮之前最多三条客户消息
-            </label>
+        <div class="chat-tools">
+          <div class="chat-actions">
+            <span id="connectionStatus" role="status" aria-live="polite">正在同步历史…</span>
+            <button class="ticket-control" id="syncHistory" type="button">同步历史</button>
+            <button class="ticket-control" id="openHandoff" type="button" aria-controls="handoffPanel" aria-expanded="false">转人工</button>
+            <button class="ticket-control" id="conversationTickets" type="button" hidden>本会话工单</button>
+            <button class="ticket-control" id="cancelHistory" type="button" hidden>取消同步</button>
+            <button class="ticket-control" id="copyUnsaved" type="button" hidden>复制未保存内容</button>
+            <a id="reloginLink" href="/login" hidden style="white-space:nowrap">重新登录</a>
           </div>
-          <div class="handoff-actions">
-            <button id="confirmHandoff" type="button">确认转人工</button>
-            <button id="closeHandoff" type="button">取消</button>
+          <section id="handoffPanel" class="handoff-panel" aria-label="转人工工单" hidden>
+            <div id="handoffForm">
+              <label for="handoffDescription">请确认要交给客服的问题</label>
+              <p id="handoffContext">客服将通过工单回复，你可以在当前会话查看处理进度。</p>
+              <textarea id="handoffDescription" rows="2"></textarea>
+              <label id="handoffRecentLabel" hidden>
+                <input id="handoffIncludeRecent" type="checkbox"> 附上这一轮之前最多三条客户消息
+              </label>
+            </div>
+            <div class="handoff-actions">
+              <button id="confirmHandoff" type="button">确认转人工</button>
+              <button id="closeHandoff" type="button">取消</button>
+            </div>
+            <div id="handoffStatus" role="status"></div>
+          </section>
+          <div style="margin:0 22px;font-size:13px;color:var(--muted)">
+            <div id="copyUnsavedStatus" role="status"></div>
+            <textarea id="copyUnsavedText" aria-label="可手动复制的未保存内容" rows="4" readonly hidden style="width:100%;box-sizing:border-box"></textarea>
           </div>
-          <div id="handoffStatus" role="status"></div>
-        </section>
-        <div style="margin:0 22px;font-size:13px;color:var(--muted)">
-          <div id="copyUnsavedStatus" role="status"></div>
-          <textarea id="copyUnsavedText" aria-label="可手动复制的未保存内容" rows="4" readonly hidden style="width:100%;box-sizing:border-box"></textarea>
         </div>
         <div class="chat-scroll" tabindex="-1" role="region" aria-label="对话消息">
           <details id="uncertainQuestions" hidden style="max-width:760px;margin:0 auto 16px;color:var(--muted)">
