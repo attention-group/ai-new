@@ -845,6 +845,38 @@ test('expired page copies the current draft and each uncertain question without 
   assert.equal(browser.location.href,'/');
 });
 
+test('expired ticket reply can be copied with other unfinished ticket drafts', async () => {
+  const tickets = [
+    {id:'T-20', status:'open', description:'导出失败'},
+    {id:'T-21', status:'open', description:'无法打印'},
+  ];
+  const {elements:e, calls, navigator} = page(url => {
+    if (url === '/api/tickets') return json({tickets, total:2, pages:1});
+    if (url === '/api/tickets/T-21/messages') return json({}, 401);
+    const ticket = tickets.find(ticket => url === '/api/tickets/' + ticket.id);
+    if (ticket) return json({ticket});
+    return null;
+  });
+  const copied = [];
+  navigator.clipboard = {writeText: async text => copied.push(text)};
+  await settle();
+  await e.openMyTickets.emit('click');
+  await e.ticketList.children[0].children[1].emit('click');
+  e.ticketMessage.value = '导出日志\n第 4 行仍报错';
+  await e.ticketMessage.emit('input');
+  await e.backToTickets.emit('click');
+  await e.ticketList.children[1].children[1].emit('click');
+  e.ticketMessage.value = '  打印重试后仍是白纸  ';
+  await e.ticketMessage.emit('input');
+  await e.ticketCompose.emit('submit');
+  assert.match(e.ticketMessageStatus.textContent, /复制未保存内容/);
+  await e.closeTickets.emit('click');
+  const count = calls.length;
+  await e.copyUnsaved.emit('click');
+  assert.deepEqual(copied, ['工单 #T-20 未发送留言\n导出日志\n第 4 行仍报错\n\n工单 #T-21 留言发送结果待核对\n  打印重试后仍是白纸  ']);
+  assert.equal(calls.length, count);
+});
+
 test('expired page selects a manual copy fallback when clipboard access is denied or unavailable',async()=>{
   for(const clipboard of [undefined,{writeText:async()=>{throw Error('denied');}}]){
     const {elements:e,navigator}=page(url=>url==='/api/me'?json({user:null}):null);
