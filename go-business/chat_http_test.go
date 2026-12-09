@@ -27,6 +27,8 @@ func TestPublicChatPersistsOnlyCompleteTurns(t *testing.T) {
 		CREATE TABLE sessions (token TEXT, user_id TEXT, username TEXT, expires_at REAL);
 		CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, created_at REAL, updated_at REAL);
 		CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT, content TEXT, at REAL);
+		CREATE TABLE chat_turn_requests (user_id TEXT, request_id TEXT, conversation_id TEXT, fingerprint TEXT, owner TEXT,
+			lease_until REAL, response TEXT, PRIMARY KEY (user_id, request_id));
 		CREATE TABLE agent_executions (id TEXT PRIMARY KEY, message_id TEXT, status TEXT, error_code TEXT, conversation_id TEXT, user_id TEXT, mode TEXT, model TEXT, retrieval_mode TEXT, duration_ms REAL, suggest_ticket BOOLEAN, sources TEXT, events TEXT, created_at REAL);
 		CREATE TABLE tried_steps (id TEXT PRIMARY KEY, user_id TEXT, step TEXT, at REAL);
 		INSERT INTO users VALUES ('u1', 'customer', 'customer', '客户');
@@ -40,7 +42,9 @@ func TestPublicChatPersistsOnlyCompleteTurns(t *testing.T) {
 		agentURL: &url.URL{Scheme: "http", Host: "agent"}, token: "secret",
 	}
 	var upstreamBody, upstreamConversationID string
+	upstreamCalls := 0
 	chat.client = &http.Client{Transport: agentTransport(func(r *http.Request) (*http.Response, error) {
+		upstreamCalls++
 		var input struct {
 			UserID         string        `json:"user_id"`
 			ConversationID string        `json:"conversation_id"`
@@ -173,6 +177,39 @@ func TestPublicChatPersistsOnlyCompleteTurns(t *testing.T) {
 	secondHistory := request("GET", "/api/conversation?conversation_id="+second.ID, "", chat.handleConversation)
 	if secondHistory.Code != 200 || !strings.Contains(secondHistory.Body.String(), "第二个答复") {
 		t.Fatalf("second conversation history: %d %s", secondHistory.Code, secondHistory.Body.String())
+	}
+
+	idempotent := `{"message":"可重试的问题","request_id":"turn-1","conversation_id":"` + second.ID + `"}`
+	before := upstreamCalls
+	firstReply := request("POST", "/api/chat", idempotent, respond)
+	repeat := request("POST", "/api/chat", idempotent, respond)
+	if firstReply.Code != 200 || repeat.Code != 200 || firstReply.Body.String() != repeat.Body.String() || upstreamCalls != before+1 {
+		t.Fatalf("retry must replay committed response: %d %s / %d %s (%d agent calls)", firstReply.Code, firstReply.Body,
+			repeat.Code, repeat.Body, upstreamCalls-before)
+	}
+	streamedReplay := request("POST", "/api/chat/stream", idempotent, func(w http.ResponseWriter, r *http.Request) { chat.respond(w, r, true) })
+	if streamedReplay.Code != 200 || !strings.Contains(streamedReplay.Body.String(), "event: done") || upstreamCalls != before+1 {
+		t.Fatalf("stream retry must use same committed response: %d %s", streamedReplay.Code, streamedReplay.Body)
+	}
+	if changed := request("POST", "/api/chat", strings.Replace(idempotent, "可重试的问题", "其他问题", 1), respond); changed.Code != 409 {
+		t.Fatalf("request ID reused for changed text: %d %s", changed.Code, changed.Body)
+	}
+	ctx := t.Context()
+	active := newChatTurn("u1", "active", second.ID, "", "正在处理")
+	if _, err := chat.store.startTurn(ctx, &active, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	blocked := request("POST", "/api/chat", `{"message":"下一轮","conversation_id":"`+second.ID+`"}`, respond)
+	if blocked.Code != 409 || !strings.Contains(blocked.Body.String(), "chat_busy") || upstreamCalls != before+1 {
+		t.Fatalf("same conversation must wait: %d %s", blocked.Code, blocked.Body)
+	}
+	other := request("POST", "/api/chat", `{"message":"另一个会话","conversation_id":"`+firstID+`"}`, respond)
+	if other.Code != 200 || upstreamCalls != before+2 {
+		t.Fatalf("another conversation must continue: %d %s", other.Code, other.Body)
+	}
+	chat.store.releaseTurn(ctx, active)
+	if after := request("POST", "/api/chat", `{"message":"下一轮","conversation_id":"`+second.ID+`"}`, respond); after.Code != 200 {
+		t.Fatalf("conversation should reopen after release: %d %s", after.Code, after.Body)
 	}
 
 }

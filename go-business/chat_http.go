@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -139,6 +140,8 @@ type agentReply struct {
 	RetrievalMode  string          `json:"retrieval_mode"`
 }
 
+var chatRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
 func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool) {
 	fields, ok := decodePublicObject(w, r)
 	if !ok {
@@ -180,15 +183,53 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 			return
 		}
 	}
-	id, err := c.store.prepareConversation(r.Context(), userID, selected)
-	if selected != "" && errors.Is(err, sql.ErrNoRows) {
+	var requestID string
+	if raw, exists := fields["request_id"]; exists {
+		requestID, valid = ticketString(raw)
+		if !valid || !chatRequestIDPattern.MatchString(requestID) {
+			chatFailure(w, http.StatusUnprocessableEntity, "请求 ID 不合法", nil)
+			return
+		}
+	}
+	turn := newChatTurn(userID, requestID, selected, edition, message)
+	replay, err := c.store.startTurn(r.Context(), &turn, selected)
+	if errors.Is(err, sql.ErrNoRows) {
 		chatFailure(w, http.StatusNotFound, "会话不存在", nil)
+		return
+	}
+	if errors.Is(err, errChatBusy) {
+		w.Header().Set("Retry-After", "2")
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "chat_busy", "detail": "当前会话还有一条问题正在处理，请稍后重试。"})
+		return
+	}
+	if errors.Is(err, errChatRequestChanged) {
+		chatFailure(w, http.StatusConflict, "同一个请求 ID 只能用于原问题", nil)
 		return
 	}
 	if err != nil {
 		chatFailure(w, http.StatusInternalServerError, "读取会话失败", err)
 		return
 	}
+	if replay != nil {
+		if stream {
+			var result agentReply
+			if err := json.Unmarshal(replay, &result); err != nil {
+				chatFailure(w, http.StatusInternalServerError, "读取已保存回答失败", err)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Accel-Buffering", "no")
+			evidence, _ := json.Marshal(map[string]json.RawMessage{"sources": result.Sources})
+			_, _ = fmt.Fprintf(w, "event: retrieval\ndata: %s\n\nevent: done\ndata: %s\n\n", evidence, replay)
+			_ = http.NewResponseController(w).Flush()
+		} else {
+			writeJSON(w, http.StatusOK, replay)
+		}
+		return
+	}
+	defer c.store.releaseTurn(r.Context(), turn)
+	id := turn.conversationID
 	payload, err := json.Marshal(map[string]any{"user_id": userID, "message": message, "edition_id": edition, "conversation_id": id})
 	if err != nil {
 		chatFailure(w, http.StatusInternalServerError, "编码 Agent 请求失败", err)
@@ -235,7 +276,7 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 			chatFailure(w, http.StatusBadGateway, "Agent 流式响应无效", nil)
 			return
 		}
-		c.forwardChatStream(w, r, response.Body, userID, id, message, started)
+		c.forwardChatStream(w, r, response.Body, turn, message, started)
 		return
 	}
 	var result agentReply
@@ -244,18 +285,17 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 		chatFailure(w, http.StatusBadGateway, "Agent 响应无效", err)
 		return
 	}
-	messageID, err := c.store.saveTurn(r.Context(), userID, id, message, result, executionFromReply(result, "reply", started))
-	if err != nil {
+	reply := map[string]any{"reply": *result.Reply, "suggest_ticket": result.Suggest, "sources": result.Sources,
+		"trace": result.Trace, "edition_id": result.EditionID}
+	if err := c.store.saveTurn(r.Context(), turn, message, result, executionFromReply(result, "reply", started), reply); err != nil {
 		chatFailure(w, http.StatusInternalServerError, "保存对话失败", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"reply": *result.Reply, "suggest_ticket": result.Suggest, "sources": result.Sources, "trace": result.Trace,
-		"conversation_id": id, "message_id": messageID, "edition_id": result.EditionID,
-	})
+	writeJSON(w, http.StatusOK, reply)
 }
 
-func (c publicChat) forwardChatStream(w http.ResponseWriter, r *http.Request, body io.Reader, userID, id, message string, started time.Time) {
+func (c publicChat) forwardChatStream(w http.ResponseWriter, r *http.Request, body io.Reader, turn chatTurn, message string, started time.Time) {
+	userID, id := turn.userID, turn.conversationID
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -305,15 +345,13 @@ frames:
 					break frames
 				}
 				result.Sources = sources
-				messageID, err := c.store.saveTurn(r.Context(), userID, id, message, result, executionFromReply(result, "stream", started))
-				if err != nil {
+				fields["sources"] = sources
+				if err := c.store.saveTurn(r.Context(), turn, message, result, executionFromReply(result, "stream", started), fields); err != nil {
 					slog.Error("保存流式对话失败", "err", err)
 					_, _ = fmt.Fprint(w, "event: error\ndata: {\"message\":\"保存对话失败\"}\n\n")
 					_ = controller.Flush()
 					return
 				}
-				fields["message_id"] = messageID
-				fields["conversation_id"] = id
 				payload, _ := json.Marshal(fields)
 				data = string(payload)
 			}

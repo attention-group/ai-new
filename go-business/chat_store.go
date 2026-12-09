@@ -125,16 +125,17 @@ func (s chatStore) listConversations(ctx context.Context, userID string) ([]conv
 	return items, rows.Err()
 }
 
-func (s chatStore) saveTurn(ctx context.Context, userID, id, message string, answer agentReply, execution *executionRecord) (string, error) {
+func (s chatStore) saveTurn(ctx context.Context, turn chatTurn, message string, answer agentReply, execution *executionRecord, payload map[string]any) error {
+	userID, id := turn.userID, turn.conversationID
 	tx, err := db.BeginWrite(ctx, s.write)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer tx.Rollback()
 	var previous float64
 	if err := tx.QueryRowContext(ctx, db.LockRows(s.write, `
 		SELECT updated_at FROM conversations WHERE id = ? AND user_id = ?`), id, userID).Scan(&previous); err != nil {
-		return "", err
+		return err
 	}
 	userAt := max(chatNow(), math.Nextafter(previous, math.Inf(1)))
 	replyAt := math.Nextafter(userAt, math.Inf(1))
@@ -147,38 +148,40 @@ func (s chatStore) saveTurn(ctx context.Context, userID, id, message string, ans
 		INSERT INTO messages (id, conversation_id, role, content, at)
 		VALUES (?, ?, 'user', ?, ?), (?, ?, 'assistant', ?, ?)`,
 		questionID, id, message, userAt, answerID, id, *answer.Reply, replyAt); err != nil {
-		return "", err
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO answer_context (message_id, question_message_id, sources, tried_step, edition_id)
 		VALUES (?, ?, ?, ?, NULLIF(?, ''))`, answerID, questionID, string(answerSources(answer.Sources)), step, answer.EditionID); err != nil {
-		return "", err
+		return err
 	}
 	title := []rune(strings.Join(strings.Fields(message), " "))
 	if len(title) > 40 {
 		title = title[:40]
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE conversations SET updated_at = ?, title = CASE WHEN title = '' THEN ? ELSE title END WHERE id = ?", replyAt, string(title), id); err != nil {
-		return "", err
+		return err
 	}
 	if step != "" {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO tried_steps (id, user_id, step, at) VALUES (?, ?, ?, ?)`,
 			chatRecordID(), userID, step, replyAt); err != nil {
-			return "", err
+			return err
 		}
 	}
 	if execution != nil {
 		sources, _ := json.Marshal(execution.Sources)
 		events, _ := json.Marshal(execution.Events)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO agent_executions (id, message_id, status, error_code, conversation_id, user_id, mode, model, retrieval_mode, duration_ms, suggest_ticket, sources, events, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, chatRecordID(), answerID, execution.Status, execution.ErrorCode, id, userID, execution.Mode, execution.Model, execution.RetrievalMode, execution.DurationMS, execution.Suggest, string(sources), string(events), replyAt); err != nil {
-			return "", err
+			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return "", err
+	payload["message_id"] = answerID
+	payload["conversation_id"] = id
+	if err := turn.complete(ctx, tx, payload); err != nil {
+		return err
 	}
-	return answerID, nil
+	return tx.Commit()
 }
 
 func (s chatStore) conversation(ctx context.Context, userID, selected string, offset, limit int, paged bool) (map[string]any, error) {

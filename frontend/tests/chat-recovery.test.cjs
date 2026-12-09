@@ -7,14 +7,17 @@ const vm = require('node:vm');
 const html = fs.readFileSync(require('node:path').join(__dirname, '../index.html'), 'utf8');
 
 test('page send timeout releases controls and preserves uncertain question outside history', async () => {
-  const match = html.match(/(async function handleSend\(\) \{[\s\S]*?)\n    function autoResize/);
+  const match = html.match(/(async function handleSend\(retry = null\) \{[\s\S]*?)\n    function autoResize/);
   const retained = [], detail = {hidden:true};
   let requestOptions, timeout;
   const {recovery} = setup(async () => []);
   const context = {
     input: {value:'尚未确认保存的问题', style:{}}, recovery, sendBtn:{}, token:'test',
-    creatingConversation:false, loadingConversations:false, chatPayload:message=>JSON.stringify({message}),
-    addUserMsg() {}, addAiContainer: () => ({}), addTyping: () => ({style:{}}),
+    creatingConversation:false, loadingConversations:false, conversationID:'first', consultEdition:{value:''},
+    pendingChatTurns:new Map(), window:{crypto:{randomUUID:()=> 'request-1'}},
+    chatTurnKey:(...parts)=>JSON.stringify(parts),
+    chatPayload:(message, request_id)=>JSON.stringify({message,request_id}), canUseSession:()=>false,
+    addUserMsg() {}, addAiContainer: () => ({replaceChildren(){}}), addTyping: () => ({style:{}}),
     addTrace() {}, addSources() {}, addConfirmTicket() {}, scrollBottom() {}, clearCopyFeedback() {},
     AbortSignal: {timeout: ms => {timeout = ms; return 'bounded-signal';}},
     // handleSend 现在会先探测流式能力；这里声明为不支持，验证非流式路径的

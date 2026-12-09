@@ -1634,7 +1634,10 @@
       const data = await res.json();
       if (request !== conversationListRequest || !canUseSession()) return;
       conversations = data.conversations;
-      if (!conversationID && conversations.length) conversationID = conversations[0].id;
+      if (!conversationID && conversations[0]?.id) {
+        selectFirstConversation(conversations[0]);
+        return;
+      }
       renderConversations();
     }
 
@@ -1642,6 +1645,14 @@
       if (conversationID || !item.id) return;
       conversationListRequest++;
       conversationID = item.id;
+      // Move the local retry to the adopted conversation without changing the original request payload.
+      for (const [key, attempt] of pendingChatTurns) {
+        if (attempt.conversationID) continue;
+        pendingChatTurns.delete(key);
+        attempt.conversationID = item.id;
+        attempt.key = chatTurnKey(item.id, attempt.editionID, attempt.text);
+        pendingChatTurns.set(attempt.key, attempt);
+      }
       if (!conversations.some(conversation => conversation.id === item.id)) conversations.unshift(item);
       renderConversations();
     }
@@ -1717,8 +1728,14 @@
     }
     consultEdition.addEventListener('change', updateProductQuestions);
 
-    function chatPayload(text) {
-      const payload = {message: text};
+    const pendingChatTurns = new Map();
+
+    function chatTurnKey(conversation, edition, text) {
+      return JSON.stringify([conversation, edition, text]);
+    }
+
+    function chatPayload(text, requestID) {
+      const payload = {message: text, request_id: requestID};
       if (conversationID) payload.conversation_id = conversationID;
       if (consultEdition.value) payload.edition_id = consultEdition.value;
       return JSON.stringify(payload);
@@ -1873,15 +1890,25 @@
 
     // 流式对话逐字渲染回答，完成帧提供已保存的消息 ID。
     // 之所以手写 SSE 解析而不用 EventSource：本接口是 POST，EventSource 只支持 GET
-    async function streamChat(text, typingEl) {
+    async function chatRejection(response) {
+      if (response.status !== 429 && response.status !== 409) return;
+      const detail = await response.json().catch(() => ({}));
+      const wait = Math.max(0, Number(response.headers?.get('Retry-After')) || 0);
+      const retry = response.status === 429 || detail.code === 'chat_busy';
+      const message = detail.detail || (response.status === 429 ? '请求太频繁。' : '当前会话暂时无法接收新问题。');
+      throw Object.assign(new Error(message), {rejected: true, retry, wait});
+    }
+
+    async function streamChat(payload, typingEl) {
       const res = await fetch('/api/chat/stream', {
         method: 'POST',
         signal: AbortSignal.timeout(120000),
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-        body: chatPayload(text),
+        body: payload,
       });
       if (res.status === 401) requireRelogin('登录已失效，请重新登录。');
       if ([404, 405, 501].includes(res.status)) return null;
+      await chatRejection(res);
       if (!res.ok || !res.body) throw new Error('stream unavailable');
 
       const reader = res.body.getReader();
@@ -1922,7 +1949,7 @@
           } else if (event === 'done') {
             if (typeof payload.reply === 'string') reply = payload.reply;
             if (!reply) throw new Error('stream empty');
-            return {reply, sources, suggest: Boolean(payload.suggest_ticket),
+            return {reply, sources, trace: payload.trace || [], suggest: Boolean(payload.suggest_ticket),
               messageID: payload.message_id, savedConversationID: payload.conversation_id};
           } else if (event === 'error') {
             throw new Error(payload.message || 'stream error');
@@ -1933,16 +1960,32 @@
       throw new Error('stream ended before completion');
     }
 
-    async function handleSend() {
-      const text = input.value.trim();
-      if (!text || creatingConversation || loadingConversations || !recovery.beginSend()) return;
+    async function handleSend(retry = null) {
+      const text = retry ? retry.text : input.value.trim();
+      if (!text || creatingConversation || loadingConversations || (retry && retry.conversationID !== conversationID)) return;
+      const editionID = consultEdition.value;
+      const key = retry?.key || chatTurnKey(conversationID, editionID, text);
+      const previous = pendingChatTurns.get(key);
+      if (retry && previous !== retry) return;
+      const wait = Math.ceil(((previous?.retryAt || 0) - Date.now()) / 1000);
+      if (wait > 0) {
+        showStatus(`请在 ${wait} 秒后重试。`);
+        return;
+      }
+      if (!recovery.beginSend()) return;
       renderedHistory = null;
-      addUserMsg(text);
-      input.value = '';
-      input.style.height = 'auto';
-      sendBtn.disabled = true;
-
-      const body = addAiContainer();
+      const attempt = previous || {key, text, conversationID, editionID, payload: chatPayload(text, window.crypto.randomUUID())};
+      pendingChatTurns.set(key, attempt);
+      if (!retry || input.value.trim() === text) {
+        input.value = '';
+        input.style.height = 'auto';
+      }
+      if (!attempt.body || attempt.body.isConnected === false) {
+        addUserMsg(text);
+        attempt.body = addAiContainer();
+      }
+      const body = attempt.body;
+      body.replaceChildren();
       const typing = addTyping(body);
 
       let reply = '';
@@ -1950,22 +1993,24 @@
       let sources = [];
       let trace = [];
       let uncertain = false;
+      let rejected = false;
       let messageID;
       let savedConversationID;
       try {
         // 只有明确不支持流式时才走普通接口。断线后的保存状态需要通过历史确认。
-        const streamed = await supportsStream() ? await streamChat(text, typing) : null;
+        const streamed = await supportsStream() ? await streamChat(attempt.payload, typing) : null;
 
         if (streamed) {
           reply = streamed.reply;
           suggest = streamed.suggest;
           sources = streamed.sources;
+          trace = streamed.trace;
           messageID = streamed.messageID;
           savedConversationID = streamed.savedConversationID;
-          // 流式接口不跑 Agent 循环，因此没有执行过程可展示
         } else {
-          const res = await fetch('/api/chat', { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: chatPayload(text) });
+          const res = await fetch('/api/chat', { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: attempt.payload });
           if (res.status === 401) requireRelogin('登录已失效，请重新登录。');
+          await chatRejection(res);
           if (!res.ok) throw new Error('对话请求失败');
           const data = await res.json();
           if (typeof data.reply !== 'string') throw new Error('对话响应格式错误');
@@ -1976,14 +2021,38 @@
           messageID = data.message_id;
           savedConversationID = data.conversation_id;
         }
+        pendingChatTurns.delete(key);
+        if (attempt.retained) {
+          const retained = document.getElementById('uncertainTexts');
+          retained.replaceChildren(...Array.from(retained.children).filter(item => item !== attempt.retained));
+          document.getElementById('uncertainQuestions').hidden = !retained.children.length;
+        }
       } catch (e) {
-        uncertain = true;
-        const retained = document.createElement('p');
-        retained.textContent = text;
-        document.getElementById('uncertainTexts').appendChild(retained);
-        document.getElementById('uncertainQuestions').hidden = false;
-        clearCopyFeedback();
-        reply = '发送结果不确定，服务可能仍在处理。请点击「同步历史」查看已保存的回答，避免重复发送。';
+        rejected = Boolean(e.rejected);
+        uncertain = !rejected;
+        if (rejected) {
+          attempt.retryAt = Date.now() + e.wait * 1000;
+          reply = e.wait ? `${e.message} 请在 ${e.wait} 秒后重试。` : e.message;
+          if (!input.value.trim()) {
+            input.value = text;
+            autoResize();
+          }
+          if (!e.retry) pendingChatTurns.delete(key);
+          showStatus(reply);
+        } else {
+          const retained = document.getElementById('uncertainTexts');
+          if (!attempt.retained || !Array.from(retained.children).includes(attempt.retained)) {
+            attempt.retained = document.createElement('p');
+            attempt.retained.textContent = text;
+            retained.appendChild(attempt.retained);
+          }
+          document.getElementById('uncertainQuestions').hidden = false;
+          clearCopyFeedback();
+          reply = '发送结果不确定，服务可能仍在处理。你可以同步历史，或用原请求重试。';
+        }
+        if (canUseSession() && (uncertain || e.retry)) {
+          body.appendChild(ticketButton('重试此问题', () => handleSend(attempt), 'ticket-control retry-chat'));
+        }
       }
 
       // 用真实回复替换「正在思考」
@@ -1997,7 +2066,7 @@
         selectFirstConversation({id: savedConversationID});
         refreshConversationTickets();
       }
-      latestSupportQuestion = {question: text, messageID};
+      if (!rejected) latestSupportQuestion = {question: text, messageID};
       if (messageID) addAnswerFeedback(body, {id: messageID}, text, suggest);
 
       if (suggest && !messageID) {
@@ -2008,7 +2077,7 @@
       }
 
       await recovery.finishSend(uncertain);
-      if (!uncertain && canUseSession()) fetchConversations().catch(() => {});
+      if (!uncertain && !rejected && canUseSession()) fetchConversations().catch(() => {});
       scrollBottom();
     }
 
@@ -2024,7 +2093,7 @@
         handleSend();
       }
     });
-    sendBtn.addEventListener('click', handleSend);
+    sendBtn.addEventListener('click', () => handleSend());
 
     function fillAndSend(t) {
       if (!canUseSession()) return;
