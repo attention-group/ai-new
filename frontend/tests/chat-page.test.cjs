@@ -205,6 +205,9 @@ test('handoff before the first reply creates a conversation and can retry the sa
   e.handoffDescription.value = '需要帮助';
   await e.confirmHandoff.emit('click');
   assert.match(e.handoffStatus.textContent, /重试/);
+  assert.equal(e.conversationSelect.disabled, false);
+  assert.equal(e.createConversation.disabled, false);
+  assert.equal(e.handoffDescription.value, '需要帮助');
   await e.confirmHandoff.emit('click');
   assert.equal(calls.filter(call => call.url === '/api/conversations' && call.method === 'POST').length, 1);
   assert.deepEqual(calls.filter(call => call.url === '/api/chat/handoff').map(call => JSON.parse(call.body)), [
@@ -1270,4 +1273,45 @@ test('a rejected normal reply can be resubmitted to reopen with the same text', 
   assert.equal(report.reopen, true);
   assert.notEqual(writes[0].request_id, writes[1].request_id);
   assert.equal(writes[0].content, writes[1].content);
+});
+
+test('handoff keeps its conversation open until the customer can see the created ticket', async () => {
+  const ticket = {id:'T-50', description:'仍然无法导出', status:'open'};
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const {elements:e, calls} = page((url, options) => {
+    if (url === '/api/conversations' && options.method !== 'POST') {
+      return json({conversations:[{id:'exports', title:'导出'}, {id:'print', title:'打印'}]});
+    }
+    if (url === '/api/chat/handoff') return pending;
+    if (url === '/api/tickets/T-50') return json({ticket});
+    if (url.startsWith('/api/tickets?conversation_id=')) return json({tickets:[], total:0});
+    return null;
+  });
+  await settle();
+  await e.openHandoff.emit('click');
+  e.handoffDescription.value = ticket.description;
+  await e.confirmHandoff.emit('click');
+  e.conversationSelect.value = 'print';
+  await e.conversationSelect.emit('change');
+  assert.equal(e.conversationSelect.value, 'exports');
+  await e.conversationList.children[1].emit('click');
+  await e.createConversation.emit('click');
+  assert.equal(e.conversationSelect.value, 'exports');
+  assert.equal(e.conversationSelect.disabled, true);
+  assert.equal(e.conversationList.children[1].disabled, true);
+  assert.equal(e.createConversation.disabled, true);
+  assert.match(e.handoffStatus.textContent, /正在提交/);
+  assert.equal(calls.some(call => call.url === '/api/conversations' && call.method === 'POST'), false);
+
+  release(json({ticket, created:true}));
+  await settle();
+  assert.equal(e.ticketDrawer.open, true);
+  assert.match(e.ticketDetail.textContent, /T-50/);
+  assert.equal(e.conversationSelect.disabled, false);
+  assert.deepEqual(JSON.parse(calls.find(call => call.url === '/api/chat/handoff').body),
+    {conversation_id:'exports', description:ticket.description});
+  await e.closeTickets.emit('click');
+  await e.conversationList.children[1].emit('click');
+  assert.equal(e.conversationSelect.value, 'print');
 });
