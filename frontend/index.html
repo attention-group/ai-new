@@ -1617,7 +1617,10 @@
       const data = await res.json();
       if (request !== conversationListRequest || !canUseSession()) return;
       conversations = data.conversations;
-      if (!conversationID && conversations.length) conversationID = conversations[0].id;
+      if (!conversationID && conversations[0]?.id) {
+        selectFirstConversation(conversations[0]);
+        return;
+      }
       renderConversations();
     }
 
@@ -1625,6 +1628,14 @@
       if (conversationID || !item.id) return;
       conversationListRequest++;
       conversationID = item.id;
+      // Move the local retry to the adopted conversation without changing the original request payload.
+      for (const [key, attempt] of pendingChatTurns) {
+        if (attempt.conversationID) continue;
+        pendingChatTurns.delete(key);
+        attempt.conversationID = item.id;
+        attempt.key = chatTurnKey(item.id, attempt.editionID, attempt.text);
+        pendingChatTurns.set(attempt.key, attempt);
+      }
       if (!conversations.some(conversation => conversation.id === item.id)) conversations.unshift(item);
       renderConversations();
     }
@@ -1698,6 +1709,10 @@
     consultEdition.addEventListener('change', updateProductQuestions);
 
     const pendingChatTurns = new Map();
+
+    function chatTurnKey(conversation, edition, text) {
+      return JSON.stringify([conversation, edition, text]);
+    }
 
     function chatPayload(text, requestID) {
       const payload = {message: text, request_id: requestID};
@@ -1928,8 +1943,10 @@
     async function handleSend(retry = null) {
       const text = retry ? retry.text : input.value.trim();
       if (!text || creatingConversation || loadingConversations || (retry && retry.conversationID !== conversationID)) return;
-      const key = retry?.key || JSON.stringify([conversationID, consultEdition.value, text]);
+      const editionID = consultEdition.value;
+      const key = retry?.key || chatTurnKey(conversationID, editionID, text);
       const previous = pendingChatTurns.get(key);
+      if (retry && previous !== retry) return;
       const wait = Math.ceil(((previous?.retryAt || 0) - Date.now()) / 1000);
       if (wait > 0) {
         showStatus(`请在 ${wait} 秒后重试。`);
@@ -1937,7 +1954,7 @@
       }
       if (!recovery.beginSend()) return;
       renderedHistory = null;
-      const attempt = previous || {key, text, conversationID, payload: chatPayload(text, window.crypto.randomUUID())};
+      const attempt = previous || {key, text, conversationID, editionID, payload: chatPayload(text, window.crypto.randomUUID())};
       pendingChatTurns.set(key, attempt);
       if (!retry || input.value.trim() === text) {
         input.value = '';
