@@ -1509,14 +1509,30 @@
     const closeHandoffButton = document.getElementById('closeHandoff');
     const handoffStatus = document.getElementById('handoffStatus');
     let activeHandoff = null;
+    const handoffDrafts = new Map();
+
+    function handoffDraftKey(conversation, message) {
+      return JSON.stringify([conversation, message || '']);
+    }
+
+    function rememberHandoff() {
+      if (!activeHandoff?.edited) return;
+      handoffDrafts.set(activeHandoff.draftKey, {
+        description: handoffDescription.value,
+        includeRecent: handoffIncludeRecent.checked,
+      });
+    }
 
     function showHandoff({question, messageID}, opener) {
       if (!canUseSession() || openHandoffButton.disabled || activeHandoff?.sending) return;
-      activeHandoff = {conversationID, messageID, opener, sending: false};
-      handoffDescription.value = limitSupportText(question);
+      rememberHandoff();
+      const draftKey = handoffDraftKey(conversationID, messageID);
+      const draft = handoffDrafts.get(draftKey);
+      activeHandoff = {conversationID, messageID, opener, draftKey, sending: false};
+      handoffDescription.value = draft?.description ?? limitSupportText(question);
       handoffDescription.disabled = false;
       handoffRecentLabel.hidden = !messageID;
-      handoffIncludeRecent.checked = Boolean(messageID);
+      handoffIncludeRecent.checked = draft?.includeRecent ?? Boolean(messageID);
       handoffIncludeRecent.disabled = !messageID;
       handoffContext.textContent = messageID
         ? '工单会附上对应的 AI 回答和参考资料。客服通过工单回复。'
@@ -1544,7 +1560,12 @@
       const draft = (input.value || '').trim();
       showHandoff(draft ? {question: draft} : latestSupportQuestion || {question: ''}, openHandoffButton);
     });
-    closeHandoffButton.addEventListener('click', () => closeHandoff(true));
+    handoffDescription.addEventListener('input', () => { if (activeHandoff) activeHandoff.edited = true; });
+    handoffIncludeRecent.addEventListener('change', () => { if (activeHandoff) activeHandoff.edited = true; });
+    closeHandoffButton.addEventListener('click', () => {
+      if (activeHandoff) handoffDrafts.delete(activeHandoff.draftKey);
+      closeHandoff(true);
+    });
     confirmHandoff.addEventListener('click', async () => {
       const handoff = activeHandoff;
       if (!handoff || handoff.sending || confirmHandoff.disabled || !canUseSession()) return;
@@ -1573,7 +1594,11 @@
             updateControls(recovery.sending || recovery.syncing);
           }
         }
-        handoff.conversationID ||= conversationID;
+        if (!handoff.conversationID && conversationID) {
+          handoffDrafts.delete(handoff.draftKey);
+          handoff.conversationID = conversationID;
+          handoff.draftKey = handoffDraftKey(conversationID, handoff.messageID);
+        }
         const {ticket, created} = await ticketRequestJSON('/api/chat/handoff', {
           conversation_id: handoff.conversationID,
           ...(handoff.messageID ? {message_id: handoff.messageID} : {}),
@@ -1587,6 +1612,7 @@
         linkedTickets = [{...ticket, message_id: handoff.messageID}, ...linkedTickets.filter(item => item.id !== ticket.id)];
         if (!alreadyLinked) linkedTicketTotal++;
         renderConversationTickets();
+        handoffDrafts.delete(handoff.draftKey);
         closeHandoff(false);
         ticketScope = handoff.conversationID;
         showTicketDetail(ticket.id, handoff.opener);
@@ -1674,6 +1700,7 @@
         return;
       }
       recovery.cancelSync();
+      rememberHandoff();
       closeHandoff(false);
       const uncertainTexts = document.getElementById('uncertainTexts');
       conversationDrafts.set(conversationID, {
