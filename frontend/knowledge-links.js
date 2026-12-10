@@ -17,22 +17,46 @@ function showOfficialSourceLink(link, content) {
   if (source) link.href = source;
 }
 
-function renderKnowledgeContent(target, content) {
+function renderKnowledgeContent(target, content, query = '') {
   const doc = target.ownerDocument;
   const parts = String(content ?? '').split(/(^https:\/\/[^\s]+$)/m);
-  target.replaceChildren(...parts.map((part, index) => {
-    if (index % 2 === 0) return doc.createTextNode(part);
+  const pattern = query ? new RegExp(query.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu') : null;
+  const marks = [];
+  let limited = false;
+
+  function renderText(text) {
+    if (!pattern || limited) return [doc.createTextNode(text)];
+    const nodes = [];
+    let end = 0;
+    for (const match of text.matchAll(pattern)) {
+      if (marks.length === 200) { limited = true; break; }
+      nodes.push(doc.createTextNode(text.slice(end, match.index)));
+      const mark = doc.createElement('mark');
+      mark.className = 'source-match';
+      mark.textContent = match[0];
+      nodes.push(mark);
+      marks.push(mark);
+      end = match.index + match[0].length;
+    }
+    nodes.push(doc.createTextNode(text.slice(end)));
+    return nodes;
+  }
+
+  target.replaceChildren(...parts.flatMap((part, index) => {
+    const nodes = renderText(part);
+    if (index % 2 === 0) return nodes;
     try {
       const url = new URL(part);
-      if (url.protocol !== 'https:' || url.username || url.password) return doc.createTextNode(part);
+      if (url.protocol !== 'https:' || url.username || url.password) return nodes;
       const link = doc.createElement('a');
       link.href = url.href;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      link.textContent = part;
-      return link;
+      link.replaceChildren(...nodes);
+      return [link];
     } catch {
-      return doc.createTextNode(part);
+      return nodes;
     }
   }));
+  return {marks, limited};
 }
