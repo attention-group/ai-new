@@ -35,6 +35,7 @@ class Element {
   }
   setAttribute(name,value) { this[name]=value; }
   focus() { this.focused=true; }
+  scrollIntoView() {}
   select() { this.selected=true; }
   showModal() { this.open=true; }
   close() { this.open=false; this.emit('close'); }
@@ -1344,6 +1345,42 @@ test('customer can open authorized sources and gets a scoped error for unavailab
   await e.closeSource.emit('click');
   await second.emit('click');
   assert.match(e.sourceContent.textContent, /无权访问/);
+});
+
+test('source reader finds literal excerpts without changing links or requesting the source again', async () => {
+  const {elements:e, calls} = page(url => {
+    if (url === '/api/sources/k1') return json({title:'排查手册', content:'概览\nError [E201]\nhttps://redis.io/docs/[e201]\n<E201>'});
+    if (url === '/api/sources/k2') return json({title:'配置手册', content:'其他内容'});
+  }, [{id:'a1',role:'assistant',content:'参考资料',sources:[
+    {id:'k1',kind:'manual',title:'排查'}, {id:'k2',kind:'manual',title:'配置'},
+  ]}]);
+  await settle();
+  const [first, second] = e.chatLog.querySelectorAll('.src-chip');
+  await first.emit('click');
+  assert.ok(e.sourceSearch, 'the loaded source should provide manual search');
+  e.sourceQuery.value = '[e201]';
+  await e.sourceSearch.emit('submit');
+  const marks = e.sourceContent.querySelectorAll('.source-match');
+  assert.equal(marks.length, 2);
+  assert.equal(marks[0].textContent, '[E201]');
+  assert.equal(marks[0]['aria-current'], 'true');
+  assert.equal(e.sourceContent.children.find(node => node.tag === 'a').href, 'https://redis.io/docs/[e201]');
+  assert.match(e.sourceStatus.textContent, /第 1 \/ 2/);
+  await e.sourceNext.emit('click');
+  assert.equal(marks[1]['aria-current'], 'true');
+  await e.sourcePrevious.emit('click');
+  assert.equal(marks[0]['aria-current'], 'true');
+  assert.equal(calls.filter(call => call.url === '/api/sources/k1').length, 1);
+  e.sourceQuery.value = '[different]';
+  await e.sourceSearch.emit('submit');
+  assert.match(e.sourceStatus.textContent, /没有找到/);
+  assert.equal(e.sourceNext.disabled, true);
+  assert.equal(e.sourceContent.querySelectorAll('.source-match').length, 0);
+  await e.closeSource.emit('click');
+  await second.emit('click');
+  assert.equal(e.sourceQuery.value, '');
+  assert.equal(e.sourceStatus.textContent, '');
+  assert.equal(e.sourceContent.querySelectorAll('.source-match').length, 0);
 });
 
 test('customer can reopen a resolved ticket with a message even when the first response is lost', async () => {

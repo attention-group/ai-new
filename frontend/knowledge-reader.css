@@ -46,3 +46,24 @@ dialog.knowledge-reader::backdrop { background: rgb(18 35 30 / 48%); }
   .knowledge-reader-head { flex-wrap: wrap; padding: 12px 14px; }
   .knowledge-reader-body { padding: 13px 14px 17px; }
 }
+
+#sourceDrawer[open] { grid-template-rows: auto auto minmax(0, 1fr); }
+.knowledge-source-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid #e0eae4;
+}
+.knowledge-source-search input { flex: 1 1 140px; min-width: 0; font: inherit; }
+.knowledge-source-search span { color: #5d7069; font-size: 12px; }
+.knowledge-reader-text .source-match { background: #fff0b3; color: #24200d; }
+.knowledge-reader-text .source-match[aria-current="true"] { background: #ffcf70; outline: 1px solid #8b5d1a; }
+
+@media (max-height: 480px) {
+  #sourceDrawer[open] {
+    grid-template-rows: auto auto minmax(7rem, 1fr);
+    overflow-y: auto;
+  }
+}

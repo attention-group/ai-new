@@ -587,6 +587,14 @@
         <button class="ticket-control" id="closeSource" type="button" autofocus>关闭</button>
       </div>
     </header>
+<form class="knowledge-source-search" id="sourceSearch" role="search" aria-label="参考资料内查找">
+      <input class="ticket-control" id="sourceQuery" type="search" aria-label="在参考资料内查找" placeholder="查找错误码或原文" maxlength="120" disabled>
+      <button class="ticket-control" id="sourceFind" type="submit" disabled>查找</button>
+      <button class="ticket-control" id="sourcePrevious" type="button" disabled>上一处</button>
+      <button class="ticket-control" id="sourceNext" type="button" disabled>下一处</button>
+      <span id="sourceStatus" role="status"></span>
+    </form>
+
     <div id="sourceReading" class="knowledge-reader-body" tabindex="0" aria-label="参考资料正文">
       <div class="knowledge-reader-text" id="sourceContent"></div>
     </div>
@@ -1355,6 +1363,50 @@
     const sourceDrawer = document.getElementById('sourceDrawer');
     const sourceTitle = document.getElementById('sourceTitle');
     const sourceContent = document.getElementById('sourceContent');
+    const sourceSearch = document.getElementById('sourceSearch');
+    const sourceQuery = document.getElementById('sourceQuery');
+    const sourceFind = document.getElementById('sourceFind');
+    const sourcePrevious = document.getElementById('sourcePrevious');
+    const sourceNext = document.getElementById('sourceNext');
+    const sourceStatus = document.getElementById('sourceStatus');
+    const sourceReading = document.getElementById('sourceReading');
+    let sourceText = null;
+    let sourceMatches = [];
+    let sourceMatchIndex = -1;
+    let sourceMatchesLimited = false;
+
+    function showSourceMatch(index) {
+      sourceMatches[sourceMatchIndex]?.setAttribute('aria-current', 'false');
+      sourceMatchIndex = (index + sourceMatches.length) % sourceMatches.length;
+      const match = sourceMatches[sourceMatchIndex];
+      match.setAttribute('aria-current', 'true');
+      sourceStatus.textContent = `第 ${sourceMatchIndex + 1} / ${sourceMatches.length} 处` +
+        (sourceMatchesLimited ? '（显示前 200 处）' : '');
+      match.scrollIntoView({block: 'center'});
+    }
+
+    sourceSearch.addEventListener('submit', event => {
+      event.preventDefault();
+      if (sourceText === null || !canUseSession()) return;
+      const query = sourceQuery.value.trim();
+      const result = renderKnowledgeContent(sourceContent, sourceText, query);
+      sourceMatches = result.marks;
+      sourceMatchesLimited = result.limited;
+      sourceMatchIndex = -1;
+      sourcePrevious.disabled = sourceNext.disabled = sourceMatches.length < 2;
+      if (sourceMatches.length) showSourceMatch(0);
+      else {
+        sourceReading.scrollTop = 0;
+        sourceStatus.textContent = query ? '原文中没有找到匹配内容。' : '';
+      }
+    });
+    sourcePrevious.addEventListener('click', () => {
+      if (sourceMatches.length > 1) showSourceMatch(sourceMatchIndex - 1);
+    });
+    sourceNext.addEventListener('click', () => {
+      if (sourceMatches.length > 1) showSourceMatch(sourceMatchIndex + 1);
+    });
+
     let sourceRequest = 0;
     let sourceOpener;
     async function showSource(source, opener) {
@@ -1364,13 +1416,21 @@
       sourceTitle.textContent = source.title;
       showOfficialSourceLink(document.getElementById('sourceOfficial'));
       sourceContent.textContent = '正在加载参考资料…';
-      document.getElementById('sourceReading').scrollTop = 0;
+      sourceText = null;
+      sourceMatches = [];
+      sourceMatchIndex = -1;
+      sourceQuery.value = '';
+      sourceStatus.textContent = '';
+      sourceQuery.disabled = sourceFind.disabled = sourcePrevious.disabled = sourceNext.disabled = true;
+      sourceReading.scrollTop = 0;
       if (!sourceDrawer.open) sourceDrawer.showModal();
       try {
         const details = await ticketRequestJSON('/api/sources/' + encodeURIComponent(source.id));
         if (request !== sourceRequest || !sourceDrawer.open || !canUseSession()) return;
         sourceTitle.textContent = details.title || source.title;
-        renderKnowledgeContent(sourceContent, details.content);
+        sourceText = details.content || '';
+        renderKnowledgeContent(sourceContent, sourceText);
+        sourceQuery.disabled = sourceFind.disabled = false;
         showOfficialSourceLink(document.getElementById('sourceOfficial'), details.content);
       } catch (error) {
         if (request !== sourceRequest || !sourceDrawer.open) return;
