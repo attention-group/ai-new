@@ -1380,9 +1380,9 @@
       sourceMatchIndex = (index + sourceMatches.length) % sourceMatches.length;
       const match = sourceMatches[sourceMatchIndex];
       match.setAttribute('aria-current', 'true');
-      match.scrollIntoView({block: 'center'});
       sourceStatus.textContent = `第 ${sourceMatchIndex + 1} / ${sourceMatches.length} 处` +
         (sourceMatchesLimited ? '（显示前 200 处）' : '');
+      match.scrollIntoView({block: 'center'});
     }
 
     sourceSearch.addEventListener('submit', event => {
