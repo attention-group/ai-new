@@ -119,6 +119,45 @@ test('quick questions follow the authorized consultation product', async () => {
   assert.equal(JSON.parse(chat.body).edition_id,'redis-8-4');
 });
 
+test('switching conversations restores the edition with its draft and uses it when sending', async () => {
+  const {elements:e, calls} = page(url => {
+    if (url === '/api/conversations') return json({conversations:[{id:'a',title:'数据库备份'}, {id:'b',title:'缓存排查'}]});
+    if (url === '/api/my-products') return json({items:[
+      {product:'PostgreSQL',version:'18',edition_id:'postgresql-18',can_ask:true,order_id:'p',expires_at:2000000000},
+      {product:'Redis',version:'8.4',edition_id:'redis-8-4',can_ask:true,order_id:'r',expires_at:2000000000},
+    ]});
+    if (url.startsWith('/api/conversation?')) {
+      const id = new URLSearchParams(url.split('?')[1]).get('conversation_id');
+      return json({messages:[],total:0,conversation_id:id});
+    }
+    return null;
+  }, []);
+  await settle();
+  e.consultEdition.value = 'postgresql-18';
+  await e.consultEdition.emit('change');
+  e.msgInput.value = '备份期间可以继续写入吗？';
+  await e.conversationList.children[1].emit('click');
+  assert.equal(e.consultEdition.value, '');
+  assert.equal(e.productSuggestions.hidden, true);
+  e.consultEdition.value = 'redis-8-4';
+  await e.consultEdition.emit('change');
+  e.msgInput.value = 'TTL 为什么返回 -2？';
+
+  e.conversationSelect.value = 'a';
+  await e.conversationSelect.emit('change');
+  assert.equal(e.consultEdition.value, 'postgresql-18');
+  assert.match(e.productQuestions.textContent, /pg_dump/);
+  assert.equal(e.msgInput.value, '备份期间可以继续写入吗？');
+  await e.sendBtn.emit('click');
+  const request = JSON.parse(calls.find(request => request.url === '/api/chat').body);
+  assert.equal(request.conversation_id, 'a');
+  assert.equal(request.edition_id, 'postgresql-18');
+  await e.conversationList.children[1].emit('click');
+  assert.equal(e.consultEdition.value, 'redis-8-4');
+  assert.match(e.productQuestions.textContent, /TTL/);
+  assert.equal(e.msgInput.value, 'TTL 为什么返回 -2？');
+});
+
 test('rate limits keep a draft and a manual retry reuses the original request ID', async () => {
   let posts = 0;
   const {elements: e, calls} = page(url => {

@@ -1676,7 +1676,10 @@
       recovery.cancelSync();
       closeHandoff(false);
       const uncertainTexts = document.getElementById('uncertainTexts');
-      conversationDrafts.set(conversationID, {input: input.value, uncertain: recovery.uncertain, retained: [...uncertainTexts.children]});
+      conversationDrafts.set(conversationID, {
+        input: input.value, editionID: consultEdition.value,
+        uncertain: recovery.uncertain, retained: [...uncertainTexts.children],
+      });
       conversationID = id;
       const draft = conversationDrafts.get(id);
       input.value = draft?.input || '';
@@ -1694,6 +1697,7 @@
       latestSupportQuestion = null;
       addBubble(addAiContainer(false), '请输入问题，开始对话。');
       renderConversations();
+      restoreConsultEdition(draft?.editionID);
       recovery.sync();
     }
 
@@ -1725,6 +1729,15 @@
       Redis: ['TTL 返回 -1 或 -2 分别是什么原因？', 'RDB 和 AOF 持久化有什么区别？', '如何用 SCAN 分批查找键？'],
       演示软件: ['导出功能一直失败', '激活码输入提示无效', '怎么申请退款？'],
     };
+
+    function restoreConsultEdition(preferred) {
+      if (consultationProducts.has(preferred)) {
+        consultEdition.value = preferred;
+      } else {
+        consultEdition.value = consultationProducts.size === 1 ? consultationProducts.keys().next().value : '';
+      }
+      updateProductQuestions();
+    }
 
     function updateProductQuestions() {
       const follow = isAtBottom();
@@ -1775,8 +1788,7 @@
             consultationProducts.set(item.edition_id, item.product || item.version);
           }
         }
-        if (consultationProducts.size === 1) consultEdition.value = consultationProducts.keys().next().value;
-        updateProductQuestions();
+        restoreConsultEdition(consultEdition.value);
         if (!items.length) list.textContent = '暂无订单';
       } catch {
         list.textContent = '购买记录暂不可用';
