@@ -1557,8 +1557,11 @@
     }
 
     openHandoffButton.addEventListener('click', () => {
-      const draft = (input.value || '').trim();
-      showHandoff(draft ? {question: draft} : latestSupportQuestion || {question: ''}, openHandoffButton);
+      const text = (input.value || '').trim();
+      const hasManualDraft = handoffDrafts.has(handoffDraftKey(conversationID)) ||
+        (activeHandoff?.edited && !activeHandoff.messageID);
+      const target = text || hasManualDraft ? {question: text} : latestSupportQuestion || {question: ''};
+      showHandoff(target, openHandoffButton);
     });
     handoffDescription.addEventListener('input', () => { if (activeHandoff) activeHandoff.edited = true; });
     handoffIncludeRecent.addEventListener('change', () => { if (activeHandoff) activeHandoff.edited = true; });
@@ -1593,11 +1596,6 @@
             creatingConversation = false;
             updateControls(recovery.sending || recovery.syncing);
           }
-        }
-        if (!handoff.conversationID && conversationID) {
-          handoffDrafts.delete(handoff.draftKey);
-          handoff.conversationID = conversationID;
-          handoff.draftKey = handoffDraftKey(conversationID, handoff.messageID);
         }
         const {ticket, created} = await ticketRequestJSON('/api/chat/handoff', {
           conversation_id: handoff.conversationID,
@@ -1682,6 +1680,13 @@
       if (conversationID || !item.id) return;
       conversationListRequest++;
       conversationID = item.id;
+      if (activeHandoff && !activeHandoff.conversationID) {
+        const draft = handoffDrafts.get(activeHandoff.draftKey);
+        handoffDrafts.delete(activeHandoff.draftKey);
+        activeHandoff.conversationID = item.id;
+        activeHandoff.draftKey = handoffDraftKey(item.id, activeHandoff.messageID);
+        if (draft) handoffDrafts.set(activeHandoff.draftKey, draft);
+      }
       // Move the local retry to the adopted conversation without changing the original request payload.
       for (const [key, attempt] of pendingChatTurns) {
         if (attempt.conversationID) continue;

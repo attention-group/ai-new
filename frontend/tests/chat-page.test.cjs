@@ -1314,6 +1314,41 @@ test('edited handoff resumes with the same answer and sharing choice after switc
   assert.equal(calls.some(call => call.url === '/api/chat/handoff'), false);
 });
 
+test('manual handoff follows the first conversation adopted while editing the form', async () => {
+  let adopted = false;
+  const rows = [
+    {id:'q1',role:'user',content:'如何检查目录？'},
+    {id:'a1',role:'assistant',question_message_id:'q1',content:'请检查目录'},
+  ];
+  const {elements:e} = page((url, options) => {
+    if (url === '/api/chat') {
+      adopted = true;
+      return json({conversation_id:'first',message_id:'a1',reply:'请检查目录'});
+    }
+    if (url === '/api/conversations' && options.method === 'POST') return json({id:'second'}, 201);
+    if (url === '/api/conversations') return json({conversations:adopted?[{id:'first'}]:[]});
+    if (url.startsWith('/api/conversation?')) {
+      const id = new URLSearchParams(url.split('?')[1]).get('conversation_id');
+      const messages = id === 'first' ? rows : [];
+      return json({messages,total:messages.length,...(id && {conversation_id:id})});
+    }
+    if (url.startsWith('/api/tickets?conversation_id=')) return json({tickets:[],total:0});
+    return null;
+  }, []);
+  await settle();
+  await e.openHandoff.emit('click');
+  e.handoffDescription.value = '排查日志还显示 E201';
+  await e.handoffDescription.emit('input');
+  e.msgInput.value = '如何检查目录？';
+  await e.sendBtn.emit('click');
+  assert.equal(e.conversationSelect.value, 'first');
+  await e.createConversation.emit('click');
+  assert.equal(e.conversationSelect.value, 'second');
+  await e.conversationList.children[1].emit('click');
+  await e.openHandoff.emit('click');
+  assert.equal(e.handoffDescription.value, '排查日志还显示 E201');
+});
+
 test('customer ticket messages reuse retry IDs, preserve drafts and mark staff replies read per account', async () => {
   const ticket = {
     id:'T-40', description:'导出失败', status:'in_progress',
