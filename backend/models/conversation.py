@@ -63,6 +63,18 @@ class Message(Base):
         }
 
 
+class ConversationSavedMessage(Base):
+    __tablename__ = "conversation_saved_messages"
+    __table_args__ = (Index("ix_conversation_saved_messages_page", "user_id", "saved_at", "message_id"),)
+
+    user_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    message_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True
+    )
+    note: Mapped[str] = mapped_column(String(500), nullable=False)
+    saved_at: Mapped[float] = mapped_column(DB_TIMESTAMP, nullable=False)
+
+
 class TriedStep(Base):
     __tablename__ = "tried_steps"
 

@@ -222,26 +222,12 @@ func (s chatStore) conversation(ctx context.Context, userID, selected string, of
 	total := 0
 	var precedingQuestionID string
 	for rows.Next() {
-		var message storedMessage
-		var questionID, sources, editionID, action, reason, comment sql.NullString
-		if err := rows.Scan(&message.ID, &message.Role, &message.Content, &message.At,
-			&questionID, &sources, &editionID, &action, &reason, &comment); err != nil {
+		message, err := scanStoredMessage(rows, precedingQuestionID)
+		if err != nil {
 			return nil, err
 		}
 		if message.Role == "user" {
 			precedingQuestionID = message.ID
-		} else if message.Role == "assistant" {
-			message.QuestionMessageID = precedingQuestionID
-			message.EditionID = editionID.String
-			if questionID.Valid {
-				message.QuestionMessageID = questionID.String
-			}
-			if sources.Valid {
-				message.Sources = answerSources(json.RawMessage(sources.String))
-			}
-			if action.Valid {
-				message.Feedback = &answerRating{Action: action.String, Reason: reason.String, Comment: comment.String}
-			}
 		}
 		if paged {
 			if err := encoder.Encode(message); err != nil {
@@ -263,4 +249,27 @@ func (s chatStore) conversation(ctx context.Context, userID, selected string, of
 		response["history_revision"] = hex.EncodeToString(digest.Sum(nil))
 	}
 	return response, nil
+}
+
+func scanStoredMessage(rows *sql.Rows, precedingQuestionID string) (storedMessage, error) {
+	var message storedMessage
+	var questionID, sources, editionID, action, reason, comment sql.NullString
+	if err := rows.Scan(&message.ID, &message.Role, &message.Content, &message.At,
+		&questionID, &sources, &editionID, &action, &reason, &comment); err != nil {
+		return message, err
+	}
+	if message.Role == "assistant" {
+		message.QuestionMessageID = precedingQuestionID
+		message.EditionID = editionID.String
+		if questionID.Valid {
+			message.QuestionMessageID = questionID.String
+		}
+		if sources.Valid {
+			message.Sources = answerSources(json.RawMessage(sources.String))
+		}
+		if action.Valid {
+			message.Feedback = &answerRating{Action: action.String, Reason: reason.String, Comment: comment.String}
+		}
+	}
+	return message, nil
 }
