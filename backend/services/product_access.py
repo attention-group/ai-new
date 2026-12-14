@@ -1,6 +1,7 @@
 """只使用当前客户有权访问的产品资料。"""
 
 import json
+import os
 import re
 import time
 import unicodedata
@@ -15,7 +16,7 @@ from backend.models import Conversation, KnowledgeDoc, Message, Order
 from backend.models.answer_feedback import AnswerContext
 from backend.models.product_access import catalog_editions, catalog_products, knowledge_editions, order_editions, validate_editions
 from backend.schemas.knowledge import IngestRequest
-from backend.services import citations, ingest, knowledge
+from backend.services import citations, ingest, knowledge, scoped_agent
 
 
 @dataclass
@@ -26,11 +27,13 @@ class ProductReply:
     trace: list[dict]
     retrieval_mode: str = "none"
     edition_id: str = ""
+    terminal: str = "completed"
+    model: str = ""
 
     def to_dict(self):
         return {
             "reply": self.reply, "sources": self.sources, "suggest_ticket": self.suggest_ticket,
-            "trace": self.trace, "retrieval_mode": self.retrieval_mode, "terminal": "completed",
+            "trace": self.trace, "retrieval_mode": self.retrieval_mode, "terminal": self.terminal, "model": self.model,
             "edition_id": self.edition_id,
         }
 
@@ -186,7 +189,7 @@ _ERROR_NEGATION = r"(?:不是|并非|不再(?:是)?|没有)"
 _ERROR_CODE = re.compile(
     rf"(?P<current>{_CURRENT_MENTION}\s*(?:又|还|仍然|仍|还是)?\s*(?:提示|出现|显示)?\s*)?"
     rf"(?P<negated>{_ERROR_NEGATION}\s*)?"
-    r"(?P<label>报错|错误代码|错误码|error\s+code)\s*[了是为]?\s*[:#]?\s*[\x60'\"(]?\s*"
+    r"(?P<label>报错|错误代码|错误码|error\s+code|失败(?=\s*[:#]?\s*e[0-9]{3,}(?![a-z0-9])))\s*[了是为]?\s*[:#]?\s*[\x60'\"(]?\s*"
     rf"(?P<code>{_ERROR_IDENTIFIER})(?![a-z0-9])"
 )
 _CORRECTED_ERROR_CODE = re.compile(
@@ -742,16 +745,20 @@ def _answer(
         return stop("no_evidence", "当前版本的资料里没有找到可引用的解法。您可以补充具体报错，或提交人工工单。", True,
                     authorized_edition=authorized_edition)
     registry = citations.SourceRegistry()
-    blocks = []
     source_sections = {}
+
+    def register(hit, section, excerpt):
+        source_sections[hit["id"]] = _procedure_id(section)
+        return citations.build_prompt_items([{**hit, "content": excerpt}], registry)[0]
+
+    evidence = []
     for hit in hits:
-        registry.register(hit)
         if requested_step:
             section, excerpt = steps[hit["id"]]
         else:
             section, excerpt = alternative or _relevant_passage(hit["content"], terms, code)
-        source_sections[hit["id"]] = _procedure_id(section)
-        blocks.append(f"《{hit['title']}》\n{excerpt}")
+        evidence.append(register(hit, section, excerpt))
+    blocks = [f"《{item['title']}》\n{item['content']}" for item in evidence]
     if requested_step:
         intro = f"以下是 {selected['product']} · {selected['name']} 排查资料中的第{requested_step}步："
     elif retry:
@@ -759,10 +766,44 @@ def _answer(
     else:
         intro = f"以下是 {selected['product']} · {selected['name']} 的相关资料摘录："
     stage = "contextual_scoped_retrieval" if context else "scoped_retrieval"
-    sources = [{**source, "procedure_id": source_sections[source["id"]]} for source in citations.public_sources(registry)]
-    if requested_step:
-        sources = [{**source, "step_number": requested_step} for source in sources]
-    return ProductReply(
-        intro + "\n\n" + "\n\n".join(blocks), sources, False,
+
+    def sources():
+        items = [{**source, "procedure_id": source_sections[source["id"]]} for source in citations.public_sources(registry)]
+        if requested_step:
+            return [{**source, "step_number": requested_step} for source in items]
+        return items
+
+    reply = ProductReply(
+        intro + "\n\n" + "\n\n".join(blocks), sources(), False,
         [{"kind": "observe", "count": len(hits), "stage": stage}], mode, authorized_edition,
     )
+    # 草稿预览不外发。无模型配置时仍可使用原有的资料摘录。
+    if preview or not os.getenv("DEEPSEEK_API_KEY", "").strip():
+        return reply
+
+    def supplement(keywords: str) -> list[dict]:
+        # 复用首检的授权快照、错误码和重试排除集。一个句柄只指向一个流程。
+        extra, _ = _search_evidence(keywords, candidates, code)
+        more_terms = _passage_terms(keywords)
+        return [
+            register(doc, *_relevant_passage(doc["content"], more_terms, code))
+            for doc in extra if doc["id"] not in source_sections
+        ]
+
+    instruction = "给出简短、可验证的排查建议。"
+    if requested_step:
+        instruction = f"只解释第{requested_step}步，不要扩展到其他步骤。"
+    elif retry:
+        instruction = "用户反馈上次方案无效，只介绍本轮新查到的方案。"
+    generated = scoped_agent.generate(
+        question, scope=f"{selected['product']} · {selected['name']}",
+        original_question=context.question if context else "", instruction=instruction,
+        knowledge=evidence, registry=registry, search=None if requested_step or alternative else supplement,
+    )
+    reply.trace.extend(generated.trace)
+    reply.terminal, reply.model = generated.terminal, generated.model
+    if generated.text:
+        by_handle = {item["handle"]: item for item in sources()}
+        reply.reply = generated.text
+        reply.sources = [by_handle[handle] for handle in generated.handles]
+    return reply

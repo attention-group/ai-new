@@ -11,6 +11,7 @@ from backend.tests.test_api_contracts import _headers, api_client
 def editions(api_client, monkeypatch):
     headers = _headers(api_client)
     catalog = "/api/admin/product-catalog"
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("RETRIEVAL_MODE", "keyword")
     assert api_client.post(catalog + "/products", headers=headers, json={"id": "csv", "name": "CSV 工具"}).status_code == 201
     for edition, name in (("csv-basic", "基础版"), ("csv-pro", "专业版")):

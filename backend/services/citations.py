@@ -171,6 +171,22 @@ def extract_handles(text: str) -> list[str]:
     return seen
 
 
+def validated_handles(text: str, registry: SourceRegistry) -> list[str]:
+    """严格校验整段回答，按首次引用排序，避免把旧句柄或伪造来源写入下一轮。"""
+    body = _REF_TAG_RE.sub("", text).strip()
+    if not body or re.search(r"</?ref\b|\[来源\s*[:：]|\[c\d+\]", body, re.I):
+        return []
+    handles = []
+    for match in _REF_TAG_RE.finditer(text):
+        handle = match[1].strip().lower()
+        source = registry.resolve(handle)
+        if not source or not source.evidence:
+            return []
+        if handle not in handles:
+            handles.append(handle)
+    return handles
+
+
 def public_sources(registry: SourceRegistry) -> list[dict]:
     """给前端的来源列表：句柄 + 可回查的最小信息。"""
     return [
