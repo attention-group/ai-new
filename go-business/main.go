@@ -84,6 +84,7 @@ func main() {
 	mux.HandleFunc("POST /public/api/login", publicLogin(writeConn))
 	mux.HandleFunc("POST /public/api/register", publicRegister(writeConn))
 	mux.HandleFunc("GET /public/api/sources/{source_id}", publicSource(conn))
+	mux.HandleFunc("GET /public/api/conversation/evidence", chat.handleAnswerEvidence)
 	mux.HandleFunc("GET /public/api/knowledge/items", publicKnowledgeItems(conn))
 	mux.HandleFunc("GET /public/api/knowledge/library", publicKnowledgeLibrary(conn))
 	mux.HandleFunc("GET /public/api/knowledge/settings", publicRetrievalSettings(conn))

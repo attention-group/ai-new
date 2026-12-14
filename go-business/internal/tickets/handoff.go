@@ -10,7 +10,10 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode"
 )
+
+var ErrHandoffCitationNotFound = errors.New("回答中没有此引用")
 
 type HandoffInput struct {
 	ConversationID       string
@@ -19,6 +22,12 @@ type HandoffInput struct {
 	UserName             string
 	Description          string
 	IncludeRecentContext bool
+}
+
+type HandoffResult struct {
+	Ticket         map[string]any
+	Created        bool
+	SourceAttached bool
 }
 
 type handoffTurn struct {
@@ -33,27 +42,47 @@ type handoffTurn struct {
 
 // CreateHandoff links one confirmed request to one ticket, even across client retries.
 func (w *Writer) CreateHandoff(ctx context.Context, input HandoffInput) (map[string]any, bool, error) {
+	result, err := w.CreateHandoffWithCitation(ctx, input, "")
+	return result.Ticket, result.Created, err
+}
+
+func (w *Writer) CreateHandoffWithCitation(ctx context.Context, input HandoffInput, sourceID string) (HandoffResult, error) {
+	if sourceID != "" && input.MessageID == "" {
+		return HandoffResult{}, ErrHandoffCitationNotFound
+	}
 	tx, err := db.BeginWrite(ctx, w.db)
 	if err != nil {
-		return nil, false, err
+		return HandoffResult{}, err
 	}
 	defer tx.Rollback()
 
-	var conversationID string
-	err = tx.QueryRowContext(ctx, db.LockRows(w.db, "SELECT id FROM conversations WHERE id = ? AND user_id = ?"),
-		input.ConversationID, input.UserID).Scan(&conversationID)
+	var conversationID, ownerID string
+	err = tx.QueryRowContext(ctx, db.LockRows(w.db, "SELECT id, user_id FROM conversations WHERE id = ? AND user_id = ?"),
+		input.ConversationID, input.UserID).Scan(&conversationID, &ownerID)
 	if err != nil {
-		return nil, false, err
+		return HandoffResult{}, err
+	}
+	if conversationID != input.ConversationID || ownerID != input.UserID {
+		return HandoffResult{}, sql.ErrNoRows
 	}
 
 	description := input.Description
 	var turn handoffTurn
 	var messageID sql.NullString
-	var requestKey string
+	var requestKey, focus string
 	if input.MessageID != "" || description == "" {
 		turn, err = readHandoffTurn(ctx, tx, conversationID, input.MessageID)
 		if err != nil {
-			return nil, false, err
+			return HandoffResult{}, err
+		}
+		if input.MessageID != "" && turn.messageID != input.MessageID {
+			return HandoffResult{}, sql.ErrNoRows
+		}
+		if sourceID != "" {
+			focus, err = turn.citationFocus(sourceID)
+			if err != nil {
+				return HandoffResult{}, err
+			}
 		}
 		requestKey = hashHandoff("question:" + turn.questionID)
 		messageID = sql.NullString{String: turn.messageID, Valid: turn.messageID != ""}
@@ -64,54 +93,136 @@ func (w *Writer) CreateHandoff(ctx context.Context, input HandoffInput) (map[str
 		requestKey = hashHandoff("manual:" + description)
 	}
 	if description == "" {
-		return nil, false, ErrEmptyDescription
+		return HandoffResult{}, ErrEmptyDescription
 	}
 
-	existing, err := scanTicket(tx.QueryRowContext(ctx, ticketSelect+`
-		WHERE user_id = ? AND id = (SELECT ticket_id FROM chat_handoffs WHERE conversation_id = ? AND request_key = ?)`,
+	ticket, err := scanTicket(tx.QueryRowContext(ctx, db.LockRows(w.db, ticketSelect+`
+		WHERE user_id = ? AND id = (SELECT ticket_id FROM chat_handoffs WHERE conversation_id = ? AND request_key = ?)`),
 		input.UserID, conversationID, requestKey))
-	if err == nil {
-		return existing.payload(), false, tx.Commit()
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, false, err
-	}
-	if input.IncludeRecentContext && turn.messageID != "" {
-		turn.previousCustomerReports, err = readRecentCustomerReports(ctx, tx, conversationID, turn.questionID)
-		if err != nil {
-			return nil, false, err
-		}
-	}
-	ticket, err := w.legacyHandoffTicket(ctx, tx, input, turn, description)
-	created := errors.Is(err, sql.ErrNoRows)
-	switch {
-	case created:
-		if db.IsMySQL(w.db) {
-			if err := lockMySQLCounter(ctx, tx); err != nil {
-				return nil, false, err
+	created := false
+	if errors.Is(err, sql.ErrNoRows) {
+		if input.IncludeRecentContext && turn.messageID != "" {
+			turn.previousCustomerReports, err = readRecentCustomerReports(ctx, tx, conversationID, turn.questionID)
+			if err != nil {
+				return HandoffResult{}, err
 			}
 		}
-		newTicket, err := w.insertTicket(ctx, tx, Ticket{
-			DedupKey: "handoff:" + hashHandoff(conversationID+":"+requestKey),
-			UserID:   input.UserID, UserName: input.UserName, Description: description,
-			Evidence: turn.evidence(description), Status: string(StatusOpen),
-		}, conversationID)
-		if err != nil {
-			return nil, false, err
+		ticket, err = w.legacyHandoffTicket(ctx, tx, input, turn, description)
+		created = errors.Is(err, sql.ErrNoRows)
+		switch {
+		case created:
+			if db.IsMySQL(w.db) {
+				if err := lockMySQLCounter(ctx, tx); err != nil {
+					return HandoffResult{}, err
+				}
+			}
+			newTicket, err := w.insertTicket(ctx, tx, Ticket{
+				DedupKey: "handoff:" + hashHandoff(conversationID+":"+requestKey),
+				UserID:   input.UserID, UserName: input.UserName, Description: description,
+				Evidence: turn.evidence(description), Status: string(StatusOpen),
+			}, conversationID)
+			if err != nil {
+				return HandoffResult{}, err
+			}
+			ticket = &newTicket
+		case err != nil:
+			return HandoffResult{}, err
 		}
-		ticket = &newTicket
-	case err != nil:
-		return nil, false, err
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO chat_handoffs (conversation_id, request_key, message_id, ticket_id, created_at) VALUES (?, ?, ?, ?, ?)`,
+			conversationID, requestKey, messageID, ticket.ID, nowSeconds()); err != nil {
+			return HandoffResult{}, err
+		}
+	} else if err != nil {
+		return HandoffResult{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO chat_handoffs (conversation_id, request_key, message_id, ticket_id, created_at) VALUES (?, ?, ?, ?, ?)`,
-		conversationID, requestKey, messageID, ticket.ID, nowSeconds()); err != nil {
-		return nil, false, err
+
+	var attached bool
+	if focus != "" {
+		attached, err = attachHandoffCitation(ctx, tx, ticket, conversationID, requestKey, turn.messageID, sourceID, focus)
+		if err != nil {
+			return HandoffResult{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, false, err
+		return HandoffResult{}, err
 	}
-	return ticket.payload(), created, nil
+	return HandoffResult{Ticket: ticket.payload(), Created: created, SourceAttached: attached}, nil
+}
+
+func (turn handoffTurn) citationFocus(sourceID string) (string, error) {
+	var sources []json.RawMessage
+	if len(turn.sources) > 128<<10 || json.Unmarshal([]byte(turn.sources), &sources) != nil {
+		return "", ErrHandoffCitationNotFound
+	}
+	for _, value := range sources {
+		var source struct{ ID, Title string }
+		if json.Unmarshal(value, &source) != nil || source.ID != sourceID {
+			continue
+		}
+		title := cleanHandoffLine(source.Title, 200)
+		if title == "" {
+			title = "未命名资料"
+		}
+		return "客户请核对引用：" + title + " [" + cleanHandoffLine(source.ID, 64) + "]", nil
+	}
+	return "", ErrHandoffCitationNotFound
+}
+
+func cleanHandoffLine(value string, limit int) string {
+	value = strings.Map(func(ch rune) rune {
+		if unicode.IsControl(ch) {
+			return ' '
+		}
+		return ch
+	}, value)
+	return truncateHandoff(strings.Join(strings.Fields(value), " "), limit)
+}
+
+func attachHandoffCitation(ctx context.Context, tx *sql.Tx, ticket *Ticket,
+	conversationID, requestKey, messageID, sourceID, focus string,
+) (bool, error) {
+	var originalMessageID sql.NullString
+	var requestedAt float64
+	if err := tx.QueryRowContext(ctx, `SELECT message_id, created_at FROM chat_handoffs
+		WHERE conversation_id = ? AND request_key = ? AND ticket_id = ?`,
+		conversationID, requestKey, ticket.ID).Scan(&originalMessageID, &requestedAt); err != nil {
+		return false, err
+	}
+	if originalMessageID.String != messageID {
+		return false, nil
+	}
+
+	// The marker intentionally has no message link, so history uses the original handoff row.
+	sourceKey := hashHandoff("citation:" + hashHandoff(messageID) + ":" + sourceID)
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM chat_handoffs
+		WHERE conversation_id = ? AND request_key = ? AND ticket_id = ?)`,
+		conversationID, sourceKey, ticket.ID).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists {
+		return true, nil
+	}
+	switch Status(ticket.Status) {
+	case StatusPendingConfirm, StatusOpen, StatusInProgress, StatusTransferredHuman:
+	default:
+		return false, nil
+	}
+	evidence := focus
+	if ticket.Evidence != "" {
+		evidence = ticket.Evidence + "\n" + focus
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE tickets SET evidence = ? WHERE id = ?", evidence, ticket.ID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chat_handoffs
+		(conversation_id, request_key, message_id, ticket_id, created_at) VALUES (?, ?, NULL, ?, ?)`,
+		conversationID, sourceKey, ticket.ID, requestedAt); err != nil {
+		return false, err
+	}
+	ticket.Evidence = evidence
+	return true, nil
 }
 
 func (w *Writer) legacyHandoffTicket(ctx context.Context, tx *sql.Tx, input HandoffInput, turn handoffTurn, description string) (*Ticket, error) {
@@ -227,9 +338,9 @@ func (t handoffTurn) evidence(description string) string {
 	if json.Unmarshal([]byte(t.sources), &sources) == nil {
 		var titles []string
 		for _, source := range sources {
-			title := truncateHandoff(source.Title, 200)
+			title := cleanHandoffLine(source.Title, 200)
 			if source.ID != "" {
-				title += " [" + truncateHandoff(source.ID, 64) + "]"
+				title += " [" + cleanHandoffLine(source.ID, 64) + "]"
 			}
 			if title != "" {
 				titles = append(titles, strings.TrimSpace(title))

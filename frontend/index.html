@@ -205,6 +205,38 @@
     }
     .ticket-drawer[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
     .ticket-drawer::backdrop { background: #152d2673; }
+    .answer-evidence { width: min(680px, 100%); }
+    .answer-evidence[open] { display: flex; flex-direction: column; }
+    .answer-evidence-head {
+      display: flex; gap: 12px; align-items: flex-start; justify-content: space-between;
+      padding: 16px 18px; background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .answer-evidence-head h2 { font-size: 17px; line-height: 1.4; }
+    .answer-evidence-edition, .answer-evidence-location, .answer-evidence-kind { font-size: 13px; color: var(--muted); }
+    .answer-evidence-status:not(:empty), .answer-evidence-retry { margin: 10px 18px 0; }
+    .answer-evidence-retry { align-self: start; }
+    .answer-evidence-body {
+      display: grid; grid-template-columns: minmax(130px, 32%) minmax(0, 1fr); align-items: start;
+      gap: 16px; min-height: 0; overflow: auto; padding: 16px 18px;
+      overscroll-behavior: contain; overflow-wrap: anywhere;
+    }
+    .answer-evidence-sources { display: grid; gap: 6px; list-style: none; }
+    .answer-evidence-source { width: 100%; text-align: start; white-space: normal; }
+    .answer-evidence-source[aria-pressed="true"] { background: var(--primary-soft); border-color: var(--primary); }
+    .answer-evidence-detail { display: grid; gap: 10px; min-width: 0; }
+    .answer-evidence-detail h3 { font-size: 16px; line-height: 1.55; }
+    .answer-evidence-excerpt, .answer-evidence-before, .answer-evidence-after {
+      white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; font-size: 14px;
+    }
+    .answer-evidence-excerpt { padding: 9px 12px; border-inline-start: 3px solid var(--primary); background: var(--primary-soft); }
+    .answer-evidence-context { border: 1px solid var(--border); padding: 8px 10px; border-radius: 8px; }
+    .answer-evidence-context summary { cursor: pointer; }
+    .answer-evidence-context p { margin-top: 8px; }
+    .answer-evidence-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    @media (max-width: 560px) {
+      .answer-evidence-body { display: flex; flex-direction: column; align-items: stretch; }
+      .answer-evidence-sources { grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); }
+    }
     .drawer-head, .ticket-toolbar, .ticket-detail-header {
       display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
     }
@@ -499,6 +531,9 @@
               <label for="handoffDescription">请确认要交给客服的问题</label>
               <p id="handoffContext">客服将通过工单回复，你可以在当前会话查看处理进度。</p>
               <textarea id="handoffDescription" rows="2"></textarea>
+              <label id="handoffCitationLabel" hidden>
+                <input id="handoffIncludeCitation" type="checkbox"> <span id="handoffCitationText"></span>
+              </label>
               <label id="handoffRecentLabel" hidden>
                 <input id="handoffIncludeRecent" type="checkbox"> 附上这一轮之前最多三条客户消息
               </label>
@@ -506,6 +541,7 @@
             <div class="handoff-actions">
               <button id="confirmHandoff" type="button">确认转人工</button>
               <button id="closeHandoff" type="button">取消</button>
+              <button id="handoffExistingTicket" type="button" hidden>查看关联工单</button>
             </div>
             <div id="handoffStatus" role="status"></div>
           </section>
@@ -579,6 +615,8 @@
       </div>
     </form>
   </dialog>
+  <dialog class="ticket-drawer answer-evidence" id="answerEvidence"></dialog>
+
   <dialog class="knowledge-reader" id="sourceDrawer" aria-labelledby="sourceTitle">
     <header class="knowledge-reader-head">
       <h2 id="sourceTitle">参考资料</h2>
@@ -587,11 +625,13 @@
         <button class="ticket-control" id="closeSource" type="button" autofocus>关闭</button>
       </div>
     </header>
-<form class="knowledge-source-search" id="sourceSearch" role="search" aria-label="参考资料内查找">
+    <form class="knowledge-source-search" id="sourceSearch" role="search" aria-label="参考资料内查找">
       <input class="ticket-control" id="sourceQuery" type="search" aria-label="在参考资料内查找" placeholder="查找错误码或原文" maxlength="120" disabled>
       <button class="ticket-control" id="sourceFind" type="submit" disabled>查找</button>
       <button class="ticket-control" id="sourcePrevious" type="button" disabled>上一处</button>
       <button class="ticket-control" id="sourceNext" type="button" disabled>下一处</button>
+      <button class="ticket-control" id="sourceLocateCitation" type="button" hidden>回到引用段落</button>
+      <button class="ticket-control" id="sourceReload" type="button" hidden>重新读取原文</button>
       <span id="sourceStatus" role="status"></span>
     </form>
 
@@ -602,6 +642,7 @@
 
   <script src="/assets/chat-recovery.js"></script>
   <script src="/assets/knowledge-links.js"></script>
+  <script src="/assets/answer-evidence.js"></script>
   <script>
     // ---- 登录守卫 ----
     const token = localStorage.getItem('token');
@@ -829,9 +870,10 @@
     let activeTicket;
     let ticketPoll;
 
-    async function ticketRequestJSON(path, body, timeout = 12000) {
+    async function ticketRequestJSON(path, body, timeout = 12000, signal) {
       const headers = { Authorization: 'Bearer ' + token };
-      const options = { headers, signal: AbortSignal.timeout(timeout) };
+      const deadline = AbortSignal.timeout(timeout);
+      const options = { headers, signal: signal ? AbortSignal.any([signal, deadline]) : deadline, cache: 'no-store' };
       if (body) {
         headers['Content-Type'] = 'application/json';
         options.method = 'POST';
@@ -1341,7 +1383,7 @@
     }
 
     // 展示 AI 回答引用的知识来源
-    function addSources(body, sources, scroll = true) {
+    function addSources(body, sources, scroll = true, messageID, editionID, question = '') {
       if (!sources || !sources.length) return;
       const wrap = document.createElement('div');
       wrap.className = 'sources';
@@ -1349,12 +1391,37 @@
       const list = document.createElement('div');
       list.className = 'src-list';
       const kindText = { manual: '手册', faq: 'FAQ', rule: '规则' };
-      sources.forEach(s => {
-        const label = `${kindText[s.kind] || '资料'} · ${s.title}`;
-        const chip = s.id ? ticketButton(label, () => showSource(s, chip), 'src-chip')
-          : ticketText('span', label, 'src-chip');
+      const openEvidence = (opener, selectedSourceID) => {
+        const answerConversationID = conversationID;
+        answerEvidence.open(opener, {
+          messageID, sources, selectedSourceID, editionLabel: sourceEditionLabels.get(editionID),
+          askSupport(source, trigger, dismiss) {
+            if (!sourceRequestActive() || !answerConversationID || conversationID !== answerConversationID ||
+                openHandoffButton.disabled || activeHandoff) return false;
+            dismiss();
+            showHandoff({question, messageID, citation: {id: source.id, title: source.title}}, trigger);
+            return true;
+          },
+        });
+      };
+      sources.forEach(source => {
+        const label = `${kindText[source.kind] || '资料'} · ${source.title}`;
+        if (!source.id) {
+          list.appendChild(ticketText('span', label, 'src-chip'));
+          return;
+        }
+        const chip = ticketButton(label, () => {
+          if (messageID && source.passage) openEvidence(chip, source.id);
+          else showSource(source, chip);
+        }, 'src-chip');
+        chip.setAttribute('aria-haspopup', 'dialog');
         list.appendChild(chip);
       });
+      if (messageID && sources.some(source => source.id) && !sources.some(source => source.passage)) {
+        const verify = ticketButton('核对引用', () => openEvidence(verify), 'src-chip');
+        verify.setAttribute('aria-haspopup', 'dialog');
+        list.appendChild(verify);
+      }
       wrap.appendChild(list);
       body.appendChild(wrap);
       if (scroll) scrollBottom();
@@ -1370,6 +1437,10 @@
     const sourceNext = document.getElementById('sourceNext');
     const sourceStatus = document.getElementById('sourceStatus');
     const sourceReading = document.getElementById('sourceReading');
+    const sourceLocateCitation = document.getElementById('sourceLocateCitation');
+    const sourceReload = document.getElementById('sourceReload');
+    const sourceEditionLabels = new Map();
+    let sourceCitation = null;
     let sourceText = null;
     let sourceMatches = [];
     let sourceMatchIndex = -1;
@@ -1407,41 +1478,108 @@
       if (sourceMatches.length > 1) showSourceMatch(sourceMatchIndex + 1);
     });
 
-    let sourceRequest = 0;
-    let sourceOpener;
-    async function showSource(source, opener) {
-      if (!canUseSession()) return;
-      const request = ++sourceRequest;
-      sourceOpener = opener;
-      sourceTitle.textContent = source.title;
+    const sourceRequestActive = () => canUseSession() && localStorage.getItem('token') === token;
+    const readAnswerEvidence = (path, {signal} = {}) => ticketRequestJSON(path, undefined, 12000, signal);
+    let sourceRequest;
+    let sourceSelection;
+
+    function resetSourceContent() {
       showOfficialSourceLink(document.getElementById('sourceOfficial'));
-      sourceContent.textContent = '正在加载参考资料…';
       sourceText = null;
+      sourceCitation = null;
       sourceMatches = [];
       sourceMatchIndex = -1;
       sourceQuery.value = '';
       sourceStatus.textContent = '';
       sourceQuery.disabled = sourceFind.disabled = sourcePrevious.disabled = sourceNext.disabled = true;
+      sourceLocateCitation.hidden = sourceReload.hidden = true;
       sourceReading.scrollTop = 0;
-      if (!sourceDrawer.open) sourceDrawer.showModal();
+    }
+
+    function showSourceCitation() {
+      if (sourceText === null || !sourceCitation || !sourceRequestActive()) return;
+      sourceQuery.value = '';
+      sourceMatches = [];
+      sourceMatchIndex = -1;
+      sourcePrevious.disabled = sourceNext.disabled = true;
+      const {citationMarks} = renderKnowledgeContent(sourceContent, sourceText, '', sourceCitation);
+      const target = citationMarks[0];
+      sourceStatus.textContent = target ? '已定位引用段落。' : '当前原文无法定位这段引用。';
+      sourceLocateCitation.hidden = !target;
+      target?.scrollIntoView({block: 'center'});
+    }
+
+    async function loadSource(selection) {
+      sourceRequest?.abort();
+      const controller = new AbortController();
+      sourceRequest = controller;
+      const {source, messageID} = selection;
+      const current = () => sourceRequest === controller && sourceDrawer.open && sourceRequestActive();
+      resetSourceContent();
+      sourceContent.textContent = '正在加载参考资料…';
       try {
-        const details = await ticketRequestJSON('/api/sources/' + encodeURIComponent(source.id));
-        if (request !== sourceRequest || !sourceDrawer.open || !canUseSession()) return;
+        const path = messageID
+          ? '/api/conversation/evidence?' + new URLSearchParams({message_id: messageID, source_id: source.id})
+          : '/api/sources/' + encodeURIComponent(source.id);
+        const details = await readAnswerEvidence(path, {signal: controller.signal});
+        if (!current()) return;
+        if (typeof details.content !== 'string') throw new Error('原文响应无效');
         sourceTitle.textContent = details.title || source.title;
-        sourceText = details.content || '';
-        renderKnowledgeContent(sourceContent, sourceText);
+        sourceText = details.content;
         sourceQuery.disabled = sourceFind.disabled = false;
-        showOfficialSourceLink(document.getElementById('sourceOfficial'), details.content);
+        showOfficialSourceLink(document.getElementById('sourceOfficial'), sourceText);
+        if (Number.isInteger(details.line) && details.line > 0 && details.excerpt) {
+          sourceCitation = {line: details.line, column: details.column, excerpt: details.excerpt};
+          showSourceCitation();
+        } else {
+          renderKnowledgeContent(sourceContent, sourceText);
+          if (source.status === 'matched') sourceStatus.textContent = '资料已更新，当前原文无法定位这段引用。';
+        }
       } catch (error) {
-        if (request !== sourceRequest || !sourceDrawer.open) return;
-        sourceContent.textContent = error.status === 404 ? '该资料已下架或当前账号无权访问。' : '资料加载失败，请关闭后重试。';
+        if (!current()) return;
+        sourceContent.textContent = error.status === 404 ? '该资料已下架或当前账号无权访问。' : '资料读取失败。';
+        sourceReload.hidden = error.status === 404;
+      } finally {
+        if (sourceRequest === controller) sourceRequest = undefined;
       }
     }
+
+    function showSource(source, opener, messageID) {
+      if (!sourceRequestActive()) return;
+      sourceSelection = {source, opener, messageID};
+      sourceTitle.textContent = source.title;
+      if (!sourceDrawer.open) sourceDrawer.showModal();
+      return loadSource(sourceSelection);
+    }
+
+    const answerEvidence = createAnswerEvidence({
+      dialog: document.getElementById('answerEvidence'),
+      request: readAnswerEvidence,
+      openSource: showSource,
+      isActive: sourceRequestActive,
+    });
+    window.addEventListener('storage', event => {
+      if (event.key !== null && event.key !== 'token' || sourceRequestActive()) return;
+      if (sourceDrawer.open) sourceDrawer.close();
+      answerEvidence.close();
+    });
+    sourceLocateCitation.addEventListener('click', showSourceCitation);
+    sourceReload.addEventListener('click', () => {
+      if (sourceSelection && !sourceRequest) {
+        document.getElementById('closeSource').focus();
+        return loadSource(sourceSelection);
+      }
+    });
     document.getElementById('closeSource').addEventListener('click', () => sourceDrawer.close());
     sourceDrawer.addEventListener('close', () => {
       if (sourceDrawer.open) return;
-      ++sourceRequest;
-      sourceOpener?.focus();
+      const opener = sourceSelection?.opener;
+      sourceRequest?.abort();
+      sourceRequest = undefined;
+      sourceSelection = undefined;
+      resetSourceContent();
+      sourceContent.replaceChildren();
+      if (sourceRequestActive() && opener?.isConnected !== false) opener?.focus();
     });
 
     function escapeHtml(s) {
@@ -1485,6 +1623,8 @@
     function requireRelogin(message) {
       if (loginRequired) return;
       loginRequired = true;
+      if (sourceDrawer.open) sourceDrawer.close();
+      answerEvidence.close();
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       if (activeTicket) {
         ticketMessageStatus.textContent = ticketDrafts.get(activeTicket.id)?.value.trim()
@@ -1565,19 +1705,28 @@
     const handoffDescription = document.getElementById('handoffDescription');
     const handoffRecentLabel = document.getElementById('handoffRecentLabel');
     const handoffIncludeRecent = document.getElementById('handoffIncludeRecent');
+    const handoffCitationLabel = document.getElementById('handoffCitationLabel');
+    const handoffIncludeCitation = document.getElementById('handoffIncludeCitation');
+    const handoffCitationText = document.getElementById('handoffCitationText');
+    const handoffExistingTicket = document.getElementById('handoffExistingTicket');
     const confirmHandoff = document.getElementById('confirmHandoff');
     const closeHandoffButton = document.getElementById('closeHandoff');
     const handoffStatus = document.getElementById('handoffStatus');
     let activeHandoff = null;
 
-    function showHandoff({question, messageID}, opener) {
+    function showHandoff({question, messageID, citation}, opener) {
       if (!canUseSession() || openHandoffButton.disabled || activeHandoff?.sending) return;
-      activeHandoff = {conversationID, messageID, opener, sending: false};
+      activeHandoff = {conversationID, messageID, citation, opener, sending: false};
       handoffDescription.value = limitSupportText(question);
       handoffDescription.disabled = false;
       handoffRecentLabel.hidden = !messageID;
       handoffIncludeRecent.checked = Boolean(messageID);
       handoffIncludeRecent.disabled = !messageID;
+      handoffCitationLabel.hidden = !citation;
+      handoffIncludeCitation.checked = Boolean(citation);
+      handoffIncludeCitation.disabled = !citation;
+      handoffCitationText.textContent = citation ? '请客服重点核对《' + citation.title + '》' : '';
+      handoffExistingTicket.hidden = true;
       handoffContext.textContent = messageID
         ? '工单会附上对应的 AI 回答和参考资料。客服通过工单回复。'
         : '客服将通过工单回复，你可以在当前会话查看处理进度。';
@@ -1605,9 +1754,16 @@
       showHandoff(draft ? {question: draft} : latestSupportQuestion || {question: ''}, openHandoffButton);
     });
     closeHandoffButton.addEventListener('click', () => closeHandoff(true));
+    handoffExistingTicket.addEventListener('click', () => {
+      const handoff = activeHandoff;
+      if (!handoff?.existingTicket || !canUseSession()) return;
+      closeHandoff(false);
+      ticketScope = handoff.conversationID;
+      showTicketDetail(handoff.existingTicket, handoff.opener);
+    });
     confirmHandoff.addEventListener('click', async () => {
       const handoff = activeHandoff;
-      if (!handoff || handoff.sending || confirmHandoff.disabled || !canUseSession()) return;
+      if (!handoff || handoff.sending || handoff.existingTicket || confirmHandoff.disabled || !canUseSession()) return;
       const description = handoffDescription.value.trim();
       if (!description || [...description].length > 500) {
         handoffStatus.textContent = '请填写 1 至 500 字的问题描述。';
@@ -1615,8 +1771,9 @@
         return;
       }
       const includeRecent = handoff.messageID && handoffIncludeRecent.checked;
+      const sourceID = handoffIncludeCitation.checked ? handoff.citation?.id : '';
       handoff.sending = true;
-      handoffIncludeRecent.disabled = true;
+      handoffIncludeCitation.disabled = handoffIncludeRecent.disabled = true;
       confirmHandoff.disabled = closeHandoffButton.disabled = handoffDescription.disabled = true;
       handoffStatus.textContent = '正在提交工单…';
       updateControls(recovery.sending || recovery.syncing);
@@ -1634,10 +1791,11 @@
           }
         }
         handoff.conversationID ||= conversationID;
-        const {ticket, created} = await ticketRequestJSON('/api/chat/handoff', {
+        const {ticket, created, source_attached: sourceAttached} = await ticketRequestJSON('/api/chat/handoff', {
           conversation_id: handoff.conversationID,
           ...(handoff.messageID ? {message_id: handoff.messageID} : {}),
           ...(includeRecent ? {include_recent_context: true} : {}),
+          ...(sourceID ? {source_id: sourceID} : {}),
           description,
         });
         if (!canUseSession() || activeHandoff !== handoff) return;
@@ -1647,19 +1805,33 @@
         linkedTickets = [{...ticket, message_id: handoff.messageID}, ...linkedTickets.filter(item => item.id !== ticket.id)];
         if (!alreadyLinked) linkedTicketTotal++;
         renderConversationTickets();
+        if (sourceID && sourceAttached !== true) {
+          handoff.existingTicket = ticket.id;
+          handoffStatus.textContent = ['closed', 'resolved'].includes(ticket.status)
+            ? '关联工单已结束，本次引用未附上。' : '工单已关联，所选引用的附加结果未确认。';
+          handoffExistingTicket.hidden = false;
+          confirmHandoff.hidden = true;
+          handoffExistingTicket.focus();
+          refreshConversationTickets();
+          return;
+        }
         closeHandoff(false);
         ticketScope = handoff.conversationID;
         showTicketDetail(ticket.id, handoff.opener);
         refreshConversationTickets();
-      } catch {
+      } catch (error) {
         if (activeHandoff === handoff) {
-          handoffStatus.textContent = loginRequired ? '请重新登录后提交。' : '未能确认工单提交结果，请重试。';
+          const invalidCitation = sourceID && (error.status === 422 || error.status === 404);
+          handoffStatus.textContent = loginRequired ? '请重新登录后提交。' :
+            invalidCitation ? '无法核对所选引用。取消勾选后仍可提交工单。' : '未能确认工单提交结果，请重试。';
         }
       } finally {
         if (activeHandoff === handoff) {
           handoff.sending = false;
-          handoffIncludeRecent.disabled = !handoff.messageID;
-          closeHandoffButton.disabled = handoffDescription.disabled = false;
+          handoffIncludeRecent.disabled = !handoff.messageID || !!handoff.existingTicket;
+          handoffIncludeCitation.disabled = !handoff.citation || !!handoff.existingTicket;
+          handoffDescription.disabled = !!handoff.existingTicket;
+          closeHandoffButton.disabled = false;
         }
         updateControls(recovery.sending || recovery.syncing);
       }
@@ -1835,6 +2007,7 @@
         const {items} = await response.json();
         for (const item of items) {
           const label = item.product ? item.product + ' · ' + item.version : '待关联产品 · ' + item.version;
+          if (item.edition_id) sourceEditionLabels.set(item.edition_id, label);
           const line = document.createElement('li');
           const expiry = new Date(item.expires_at * 1000).toLocaleDateString();
           line.textContent = label + '（' + (item.can_ask ? '可咨询' : '不可咨询') +
@@ -1915,8 +2088,9 @@
           } else if (message.role === 'assistant') {
             const body = addAiContainer(false);
             addBubble(body, message.content);
-            addSources(body, message.sources, false);
-            addAnswerFeedback(body, message, questions.get(message.question_message_id) ?? question);
+            const answerQuestion = questions.get(message.question_message_id) ?? question;
+            addSources(body, message.sources, false, message.id, message.edition_id, answerQuestion);
+            addAnswerFeedback(body, message, answerQuestion);
           }
         }
         renderedHistory = messages;
@@ -1933,6 +2107,8 @@
     document.getElementById('cancelHistory').addEventListener('click', () => recovery.cancelSync());
     window.addEventListener('pagehide', () => {
       pageActive = false;
+      if (sourceDrawer.open) sourceDrawer.close();
+      answerEvidence.close();
       clearTimeout(ticketPoll);
       recovery.cancelSync();
     });
@@ -2032,7 +2208,8 @@
           } else if (event === 'done') {
             if (typeof payload.reply === 'string') reply = payload.reply;
             if (!reply) throw new Error('stream empty');
-            return {reply, sources, trace: payload.trace || [], suggest: Boolean(payload.suggest_ticket),
+            return {reply, sources: Array.isArray(payload.sources) ? payload.sources : sources,
+              editionID: payload.edition_id, trace: payload.trace || [], suggest: Boolean(payload.suggest_ticket),
               messageID: payload.message_id, savedConversationID: payload.conversation_id};
           } else if (event === 'error') {
             throw new Error(payload.message || 'stream error');
@@ -2078,6 +2255,7 @@
       let uncertain = false;
       let rejected = false;
       let messageID;
+      let answerEditionID;
       let savedConversationID;
       try {
         // 只有明确不支持流式时才走普通接口。断线后的保存状态需要通过历史确认。
@@ -2089,6 +2267,7 @@
           sources = streamed.sources;
           trace = streamed.trace;
           messageID = streamed.messageID;
+          answerEditionID = streamed.editionID;
           savedConversationID = streamed.savedConversationID;
         } else {
           const res = await fetch('/api/chat', { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: attempt.payload });
@@ -2102,6 +2281,7 @@
           sources = data.sources || [];
           trace = data.trace || [];
           messageID = data.message_id;
+          answerEditionID = data.edition_id;
           savedConversationID = data.conversation_id;
         }
         pendingChatTurns.delete(key);
@@ -2144,7 +2324,7 @@
 
       // 先展示系统做过什么，再展示引用了什么
       addTrace(body, trace);
-      addSources(body, sources);
+      addSources(body, sources, true, messageID, answerEditionID, text);
       if (savedConversationID && !conversationID && canUseSession()) {
         selectFirstConversation({id: savedConversationID});
         refreshConversationTickets();

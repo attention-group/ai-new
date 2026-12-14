@@ -134,18 +134,30 @@ def split_into_chunks(
     size: int = CHUNK_SIZE,
     overlap: int = CHUNK_OVERLAP,
 ) -> list[str]:
-    """把正文切成分块。
+    """按原文顺序返回分块文本。"""
+    return [content[start:end] for start, end in chunk_spans(content, size=size, overlap=overlap)]
+
+
+def chunk_spans(
+    content: str,
+    *,
+    size: int = CHUNK_SIZE,
+    overlap: int = CHUNK_OVERLAP,
+) -> list[tuple[int, int]]:
+    """返回各分块在原文中的半开字符区间。
 
     优先在段落边界断开：块太短没有信息量，把段落切断又会让条件与结论
     分家。找不到合适边界时退回硬切，但保证不产生空块。
     """
-    text = (content or "").strip()
+    text = (content or "").lstrip()
+    offset = len(content or "") - len(text)
+    text = text.rstrip()
     if not text:
         return []
     if len(text) <= size:
-        return [text]
+        return [(offset, offset + len(text))]
 
-    chunks: list[str] = []
+    spans: list[tuple[int, int]] = []
     start = 0
     while start < len(text):
         end = min(start + size, len(text))
@@ -157,14 +169,15 @@ def split_into_chunks(
                 if pos > size // 2:
                     end = start + pos + len(sep)
                     break
-        piece = text[start:end].strip()
+        window = text[start:end]
+        piece = window.lstrip()
         if piece:
-            chunks.append(piece)
+            spans.append((offset + end - len(piece), offset + start + len(window.rstrip())))
         if end >= len(text):
             break
         # 下一块回退 overlap，保持上下文衔接；至少前进一个字符避免死循环
         start = max(end - overlap, start + 1)
-    return chunks
+    return spans
 
 
 def _count_chunks(title: str, content: str) -> int:

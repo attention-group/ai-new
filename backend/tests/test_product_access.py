@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 
 import pytest
 from fastapi import FastAPI
@@ -97,8 +98,27 @@ def _ask_scoped(client, path, message, *, user="buyer", edition="", conversation
     assert response.status_code == 200, response.text
     if path == "reply":
         return response.json()
-    done = next(frame for frame in response.text.split("\n\n") if frame.startswith("event: done\n"))
-    return json.loads(done.split("\ndata: ", 1)[1])
+    frames = dict(frame.split("\ndata: ", 1) for frame in response.text.strip().split("\n\n"))
+    done = json.loads(frames["event: done"])
+    assert json.loads(frames["event: retrieval"])["sources"] == done["sources"]
+    return done
+
+
+def _assert_passage(answer, content, excerpt, *, after=""):
+    raw, quoted = content.encode(), excerpt.encode()
+    start = raw.index(quoted, len(after.encode()))
+    end = start + len(quoted)
+    probe = sum((byte + 1) * 257 ** index for index, byte in enumerate(reversed(quoted[:24]))) % 2 ** 64
+    expected = {
+        "start": start, "end": end, "digest": sha256(quoted).hexdigest(),
+        "document_digest": sha256(raw).hexdigest(), "prefix_probe": f"{probe:016x}",
+    }
+    for side, context in (("before", raw[max(0, start - 128):start]), ("after", raw[end:end + 128])):
+        if context:
+            expected[f"{side}_bytes"] = len(context)
+            expected[f"{side}_digest"] = sha256(context).hexdigest()
+    assert excerpt in answer["reply"]
+    assert answer["sources"][0]["passage"] == expected
 
 
 def _remember_turn(db, conversation, at, question, edition, source):
@@ -225,7 +245,7 @@ def test_retry_can_use_an_unseen_procedure_for_the_same_error_in_the_same_manual
     session = "buyer-session"
     with database.SessionLocal() as db, db.begin():
         db.add(Conversation(id=session, user_id="buyer", created_at=1, updated_at=10))
-        db.get(KnowledgeDoc, "allowed").content = (
+        content = (
             "## E201 导出到本地目录\n1. 核对本地目录的写入权限。\n\n"
             "## E201 导出到网络目录\n1. 检查网络共享的连接状态。\n2. 重新连接网络共享。\n\n"
             "## E201 导出概览\n请参考检查表。\n### E202 重置\n1. 清空全部数据。\n\n"
@@ -235,6 +255,7 @@ def test_retry_can_use_an_unseen_procedure_for_the_same_error_in_the_same_manual
             "## E201 导出到云目录\n" + "部署限制。" * 120 + "\n1. 检查连接。\n\n"
             "## E202 导出\n1. 清空所有导出任务。"
         )
+        db.get(KnowledgeDoc, "allowed").content = content
 
     question = "导出报错 E201 怎么处理"
     first = _ask_scoped(scoped_stack, path, question, conversation=session)
@@ -248,12 +269,14 @@ def test_retry_can_use_an_unseen_procedure_for_the_same_error_in_the_same_manual
     assert "检查网络共享" in retry["reply"]
     assert "核对本地目录" not in retry["reply"] and "清空所有导出任务" not in retry["reply"]
     assert not retry["suggest_ticket"]
+    _assert_passage(retry, content, "## E201 导出到网络目录\n1. 检查网络共享的连接状态。\n2. 重新连接网络共享。")
     with database.SessionLocal() as db, db.begin():
         _remember_turn(db, session, 4, "还是不行", "a-pro", retry["sources"])
 
     next_step = _ask_scoped(scoped_stack, path, "第二步怎么做", conversation=session)
     assert "重新连接网络共享" in next_step["reply"]
     assert next_step["sources"][0]["procedure_id"] == retry["sources"][0]["procedure_id"]
+    _assert_passage(next_step, content, "2. 重新连接网络共享。")
 
     exhausted = _ask_scoped(scoped_stack, path, "还是不行", conversation=session)
     assert not exhausted["sources"] and exhausted["suggest_ticket"]
@@ -487,13 +510,45 @@ def test_scoped_error_does_not_present_similar_code_as_an_answer(scoped_stack):
 
 
 def test_scoped_non_error_question_excerpts_relevant_late_passage(scoped_stack):
+    excerpt = "## 导出到 CSV\n在格式列表中选择 CSV，保留表头后确认。"
+    content = " \n# 产品介绍\n" + "其他功能背景。" * 150 + "\n\n" + excerpt + "\n "
     with database.SessionLocal() as db, db.begin():
         doc = db.get(KnowledgeDoc, "allowed")
-        doc.content = "# 产品介绍\n" + "其他功能背景。" * 150 + "\n\n## 导出到 CSV\n在格式列表中选择 CSV，保留表头后确认。"
+        doc.content = content
 
     answer = _ask_scoped(scoped_stack, "reply", "导出报错 3 次，怎么导出到 CSV")
     assert [item["id"] for item in answer["sources"]] == ["allowed"]
     assert "在格式列表中选择 CSV，保留表头后确认" in answer["reply"]
+    _assert_passage(answer, content, excerpt)
+
+
+def test_clipped_excerpt_anchors_only_original_text(scoped_stack):
+    excerpt = "🐙" * 500
+    content = " \r\n" + excerpt + "🐙剩余内容\r\n"
+    with database.SessionLocal() as db, db.begin():
+        doc = db.get(KnowledgeDoc, "allowed")
+        doc.title = "CSV export"
+        doc.keywords = ["CSV export"]
+        doc.content = content
+
+    answer = _ask_scoped(scoped_stack, "reply", "CSV export")
+    assert answer["reply"].endswith(excerpt + "…")
+    _assert_passage(answer, content, excerpt)
+
+
+def test_normalized_step_anchors_at_selected_procedure_with_duplicate_text(scoped_stack):
+    prior = "## 报错 E2010\r\n2. 核对文件  \r\n需要等待同步完成后再检查输出目录。\r\n\r\n"
+    line = "需要等待同步完成后再检查输出目录。"
+    content = prior + "## 报错 E201\r\n1. 重新运行导出\r\n2. 核对文件  \r\n" + line + "\r\n"
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="buyer-session", user_id="buyer", created_at=1, updated_at=10))
+        _remember_turn(db, "buyer-session", 2, "导出报错 E201 怎么处理", "a-pro", "allowed")
+        db.get(KnowledgeDoc, "allowed").content = content
+
+    answer = _ask_scoped(scoped_stack, "stream", "第二步怎么做", conversation="buyer-session")
+    assert answer["reply"].endswith("2. 核对文件\n" + line)
+    assert answer["sources"][0]["step_number"] == 2
+    _assert_passage(answer, content, line, after=prior)
 
 
 def test_scoped_long_error_section_can_quote_steps_beyond_the_error_heading(scoped_stack):
