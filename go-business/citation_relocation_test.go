@@ -24,10 +24,28 @@ func TestEvidenceRelocatesOnlyExactExcerptWithMatchingContext(t *testing.T) {
 		PrefixProbe: fmt.Sprintf("%016x", probe), BeforeBytes: len(before), BeforeDigest: digest(before),
 		AfterBytes: len(after), AfterDigest: digest(after),
 	}
-	raw, err := json.Marshal(fields)
+	raw, err := json.Marshal(struct {
+		relocationAnchor
+		DocumentDigest string `json:"document_digest"`
+	}{fields, digest(original)})
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("copy at original byte offset cannot override the verified section", func(t *testing.T) {
+		wrongHeading := strings.Repeat("x", len(before)-1) + "\n"
+		changed := wrongHeading + excerpt + "\n" + original
+		var item answerEvidenceItem
+		item.matchPassage(changed, raw)
+		if item.Status != "matched" || !item.Relocated || item.Line <= 2 || !strings.HasSuffix(item.Before, before) {
+			t.Fatalf("wanted the relocated original section, got %+v", item)
+		}
+		item = answerEvidenceItem{}
+		item.matchPassage(wrongHeading+excerpt+after, raw)
+		if item.Status != "changed" || item.Excerpt != "" {
+			t.Fatalf("repeated text in a different section cannot verify the old citation: %+v", item)
+		}
+	})
 
 	for _, tc := range []struct {
 		name string

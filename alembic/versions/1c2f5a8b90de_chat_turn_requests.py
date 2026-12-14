@@ -27,4 +27,4 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_table("chat_turn_requests")
+    raise RuntimeError("不支持自动回退，以保留会话租约和已提交的问答重放结果。")

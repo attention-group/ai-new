@@ -38,6 +38,7 @@ class ChatProvider(Protocol):
         *,
         model: str | None = None,
         temperature: float = 0.7,
+        timeout: float | None = None,
     ) -> str:
         """根据消息序列生成回复。"""
         ...
@@ -71,8 +72,10 @@ class OpenAICompatChatProvider:
         *,
         model: str | None = None,
         temperature: float = 0.7,
+        timeout: float | None = None,
     ) -> str:
-        resp = self._client.chat.completions.create(
+        client = self._client if timeout is None else self._client.with_options(timeout=timeout, max_retries=0)
+        resp = client.chat.completions.create(
             model=model or self._model,
             messages=list(messages),
             temperature=temperature,

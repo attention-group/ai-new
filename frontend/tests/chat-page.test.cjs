@@ -1487,6 +1487,7 @@ test('asking support from a citation preserves the original question and submits
   assert.equal(payloads[0].message_id, 'a1');
   assert.match(e.handoffStatus.textContent, /引用未附上/);
   assert.equal(e.handoffExistingTicket.hidden, false);
+  assert.equal(e.chatLog.querySelector('.ticket-card'), null, 'unconfirmed attachment must not replace an answer link');
   await e.handoffExistingTicket.emit('click');
   assert.equal(e.ticketDrawer.open, true);
 });
@@ -1517,6 +1518,27 @@ test('omitting the selected citation still hands off the original answer', async
   assert.equal(sent.message_id, 'a1');
   assert.equal(Object.hasOwn(sent, 'source_id'), false);
   assert.equal(e.ticketDrawer.open, true);
+});
+
+test('an account change clears a pending citation handoff and blocks its submission', async () => {
+  const rows = [{id:'a1', role:'assistant', content:'排查答案', sources:[
+    {id:'k1',title:'导出手册',kind:'manual',passage:{start:10,end:20}},
+  ]}];
+  const {elements:e,evidenceOpens,browser,storage,calls} = page(url => {
+    if (url === '/api/conversations') return json({conversations:[{id:'c1',title:'排查'}]});
+    if (url.startsWith('/api/conversation?')) return json({conversation_id:'c1',messages:rows,total:rows.length});
+  });
+  await settle();
+  const opener = e.chatLog.querySelector('.src-chip');
+  await opener.emit('click');
+  evidenceOpens[0].askSupport({id:'k1',title:'导出手册'}, opener, () => {});
+  e.handoffDescription.value = '账户一的未提交内容';
+  storage.set('token','other-account');
+  await e.confirmHandoff.emit('click');
+  assert.equal(calls.some(call=>call.url==='/api/chat/handoff'), false);
+  await browser.emit('storage',{key:'token'});
+  assert.equal(e.handoffPanel.hidden, true);
+  assert.equal(e.handoffDescription.value, '');
 });
 
 test('customer can reopen a resolved ticket with a message even when the first response is lost', async () => {

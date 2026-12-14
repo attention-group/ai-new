@@ -16,7 +16,7 @@ from backend.models.user import RefreshToken, RevokedToken
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD_REVISION = "d1178ec7c657"
-HEAD_REVISION = "62f03abc4971"
+HEAD_REVISION = "1c2f5a8b90de"
 
 
 QUERY_INDEXES = {
@@ -322,6 +322,7 @@ def test_baseline_downgrade_is_refused_without_losing_data_or_version(migration_
         command.downgrade(config, "base")
     assert _version(connection) == HEAD_REVISION
     assert connection.scalar(sa.text("SELECT COUNT(*) FROM tickets")) == 1
+    assert sa.inspect(connection).has_table("chat_turn_requests")
 
 
 def test_injected_connection_has_priority_and_remains_open(migration_env, monkeypatch):

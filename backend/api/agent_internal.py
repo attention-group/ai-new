@@ -75,7 +75,7 @@ def scoped_stream(req: ScopedRequest):
     result = product_access.answer(req.user_id, req.message, req.edition_id, req.conversation_id)
     return stream_response(
         [], result.sources, result.suggest_ticket, metadata={
-            "trace": result.trace, "retrieval_mode": result.retrieval_mode, "terminal": "completed",
+            "trace": result.trace, "retrieval_mode": result.retrieval_mode, "terminal": result.terminal, "model": result.model,
             "edition_id": result.edition_id,
         },
         prepared_reply=result.reply,

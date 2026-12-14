@@ -22,6 +22,7 @@ def scoped_stack(monkeypatch, tmp_path):
     monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
     monkeypatch.setattr(product_access.time, "time", lambda: 100)
     monkeypatch.setenv("AGENT_INTERNAL_TOKEN", "test-scope")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("RETRIEVAL_MODE", "keyword")
     monkeypatch.setattr(knowledge.go_client, "search", lambda *args: None)
     with database.SessionLocal() as db, db.begin():
@@ -104,7 +105,7 @@ def _ask_scoped(client, path, message, *, user="buyer", edition="", conversation
     return done
 
 
-def _assert_passage(answer, content, excerpt, *, after=""):
+def _expected_passage(content, excerpt, *, after=""):
     raw, quoted = content.encode(), excerpt.encode()
     start = raw.index(quoted, len(after.encode()))
     end = start + len(quoted)
@@ -117,8 +118,12 @@ def _assert_passage(answer, content, excerpt, *, after=""):
         if context:
             expected[f"{side}_bytes"] = len(context)
             expected[f"{side}_digest"] = sha256(context).hexdigest()
+    return expected
+
+
+def _assert_passage(answer, content, excerpt, *, after=""):
     assert excerpt in answer["reply"]
-    assert answer["sources"][0]["passage"] == expected
+    assert answer["sources"][0]["passage"] == _expected_passage(content, excerpt, after=after)
 
 
 def _remember_turn(db, conversation, at, question, edition, source):
@@ -733,3 +738,120 @@ def test_scoped_retracted_error_is_not_used_as_evidence(scoped_stack, query):
         db.get(KnowledgeDoc, "allowed").content = "## 报错 E201\n清空旧缓存。"
     answer = _ask_scoped(scoped_stack, "reply", query)
     assert answer["trace"][0]["reason"] == "confirm_error_code" and not answer["sources"]
+
+
+@pytest.fixture
+def model(scoped_stack, monkeypatch):
+    """真实 SDK + 进程内 HTTP 传输，测试不能读取开发者的真实密钥或访问外网。"""
+    import httpx
+    from backend.providers import OpenAICompatChatProvider
+    from backend.services import llm
+
+    calls, answers = [], []
+
+    def complete(request):
+        calls.append(json.loads(request.content)["messages"])
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(200, json={
+            "id": "test", "object": "chat.completion", "created": 1, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": answer}}],
+        })
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "fixture")
+    provider = OpenAICompatChatProvider(base_url="https://fixture.invalid")
+    with provider._client, httpx.Client(transport=httpx.MockTransport(complete)) as http:
+        provider._client = provider._client.with_options(http_client=http)
+        monkeypatch.setattr(llm, "_default_provider", provider)
+        yield calls, answers
+
+
+@pytest.mark.parametrize("path", ["reply", "stream"])
+def test_scoped_model_can_only_supplement_from_authorized_corpus(scoped_stack, model, path):
+    calls, answers = model
+    excerpt = "角色编辑后需保存。"
+    content = " \n" + excerpt + "\n "
+    with database.SessionLocal() as db, db.begin():
+        db.add(KnowledgeDoc(id="new-source", title="角色说明", kind="manual", keywords=["角色"],
+                            content=content))
+        db.flush()
+        db.execute(knowledge_editions.insert().values(knowledge_id="new-source", edition_id="a-pro"))
+    answers.extend(["ACTION: search_knowledge 角色", '编辑后保存。<ref id="c2"/>'])
+    result = _ask_scoped(scoped_stack, path, "导出失败")
+    assert result["model"] == "fixture" and result["terminal"] == "completed"
+    assert result["reply"] == "编辑后保存。[来源: 角色说明]"
+    assert [(s["id"], s["handle"]) for s in result["sources"]] == [("new-source", "c2")]
+    assert result["sources"][0]["procedure_id"]
+    assert result["sources"][0]["passage"] == _expected_passage(content, excerpt)
+    assert [event["kind"] for event in result["trace"]] == ["observe", "step", "action", "observe", "step", "done"]
+    assert len(calls) == 2 and "角色编辑后需保存" not in str(calls[0])
+    assert "[c2] 角色说明" in str(calls[1])
+    assert "绘图软件 · 专业版" in str(calls[0])
+    assert all(word not in str(calls) for word in ("basic-private", "other-private", "unmapped", "buyer"))
+    assert all("query" not in event for event in result["trace"])
+
+
+def test_scoped_model_step_context_is_narrow_and_preserves_progress(scoped_stack, model):
+    calls, answers = model
+    with database.SessionLocal() as db, db.begin():
+        db.add(Conversation(id="test", user_id="buyer", created_at=1, updated_at=10))
+        _remember_turn(db, "test", 2, "导出失败", "a-pro", "allowed")
+    answers.extend(['请启用导出权限。<ref id="c1"/>', "ACTION: search_knowledge 其他流程"])
+    second = _ask_scoped(scoped_stack, "stream", "第一步做完了，下一步呢", conversation="test")
+    assert second["sources"][0]["step_number"] == 2 and "来源: 导出排查" in second["reply"]
+    assert "导出失败" in str(calls[0]) and "启用导出权限" in str(calls[0])
+    assert all(word not in str(calls[0]) for word in ("历史回答内容", "打开导出面板", "重新启动导出任务"))
+    with database.SessionLocal() as db, db.begin():
+        _remember_turn(db, "test", 4, "第一步做完了，下一步呢", "a-pro", second["sources"])
+    third = _ask_scoped(scoped_stack, "reply", "然后呢", conversation="test")
+    assert len(calls) == 2 and third["sources"][0]["step_number"] == 3
+    assert "重新启动导出任务" in third["reply"] and "ACTION:" not in third["reply"]
+    assert third["sources"][0]["procedure_id"] == second["sources"][0]["procedure_id"]
+
+
+@pytest.mark.parametrize("outputs,terminal", [
+    (["无依据"], "completed"),
+    (['虚构<ref id="c1"/><ref id="c99"/>'], "completed"),
+    (['虚构<ref id="c1"/><ref id="fake"/>'], "completed"),
+    (['ACTION: other <ref id="c1"/>'], "completed"),
+    (["ACTION: search_knowledge 重复"] * 2, "max_iterations"),
+    ([""] * 3, "max_iterations"),
+    ([TimeoutError("private failure")], "model_error"),
+])
+def test_scoped_model_falls_back_without_leaking_control_text(scoped_stack, model, outputs, terminal):
+    calls, answers = model
+    answers.extend(outputs)
+    result = _ask_scoped(scoped_stack, "stream", "导出失败")
+    assert "导出步骤 allowed" in result["reply"] and "虚构" not in result["reply"]
+    assert result["trace"][-1]["kind"] == "fallback" and result["terminal"] == terminal
+    assert "private failure" not in str(result) and "重复" not in str(result)
+    assert len(calls) == len(outputs)
+
+
+def test_no_model_on_denial_missing_evidence_handoff_or_draft(scoped_stack, model):
+    calls, _ = model
+    for question in ("报表软件怎么导出", "打印时黑屏", "转人工", "然后呢"):
+        assert not _ask_scoped(scoped_stack, "reply", question)["sources"]
+    assert product_access.preview_answer("导出失败", "a-pro", "allowed")["matched"]
+    assert not calls
+
+
+def test_model_tool_cannot_switch_version_or_error_code(scoped_stack, model):
+    calls, answers = model
+    excerpt = "E201 导出失败，请检查权限。"
+    with database.SessionLocal() as db, db.begin():
+        db.get(KnowledgeDoc, "allowed").content = excerpt
+        db.get(KnowledgeDoc, "basic-private").content = "E201 基础版内部说明"
+        db.add(KnowledgeDoc(id="different", title="E202 恢复", kind="manual", keywords=["恢复"],
+                            content="E202 专用恢复方案"))
+        db.flush()
+        db.execute(knowledge_editions.insert().values(knowledge_id="different", edition_id="a-pro"))
+    answers.extend(["ACTION: search_knowledge 基础版 E201", "ACTION: search_knowledge 恢复 E202",
+                    '检查权限。<ref id="c1"/>'])
+    result = _ask_scoped(scoped_stack, "reply", "导出失败 E201")
+    assert len(calls) == 3 and "内部说明" not in str(calls) and "专用恢复方案" not in str(calls)
+    assert result["reply"] == "检查权限。[来源: 导出排查]"
+    assert [item["id"] for item in result["sources"]] == ["allowed"]
+    assert result["sources"][0]["passage"] == _expected_passage(excerpt, excerpt)

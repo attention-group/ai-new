@@ -1559,9 +1559,16 @@
       isActive: sourceRequestActive,
     });
     window.addEventListener('storage', event => {
-      if (event.key !== null && event.key !== 'token' || sourceRequestActive()) return;
+      if ((event.key !== null && event.key !== 'token') || localStorage.getItem('token') === token) return;
       if (sourceDrawer.open) sourceDrawer.close();
       answerEvidence.close();
+      if (activeHandoff?.citation) {
+        closeHandoff(false);
+        handoffDescription.value = '';
+        handoffCitationText.textContent = '';
+        handoffIncludeCitation.checked = false;
+        updateControls(recovery.sending || recovery.syncing);
+      }
     });
     sourceLocateCitation.addEventListener('click', showSourceCitation);
     sourceReload.addEventListener('click', () => {
@@ -1764,6 +1771,7 @@
     confirmHandoff.addEventListener('click', async () => {
       const handoff = activeHandoff;
       if (!handoff || handoff.sending || handoff.existingTicket || confirmHandoff.disabled || !canUseSession()) return;
+      if (handoff.citation && !sourceRequestActive()) return;
       const description = handoffDescription.value.trim();
       if (!description || [...description].length > 500) {
         handoffStatus.textContent = '请填写 1 至 500 字的问题描述。';
@@ -1801,20 +1809,20 @@
         if (!canUseSession() || activeHandoff !== handoff) return;
         const status = ticketStatusText[ticket.status] || ticket.status;
         handoffStatus.textContent = (created ? '已提交' : '已关联') + '工单 #' + ticket.id + ' · ' + status;
-        const alreadyLinked = linkedTickets.some(item => item.id === ticket.id);
-        linkedTickets = [{...ticket, message_id: handoff.messageID}, ...linkedTickets.filter(item => item.id !== ticket.id)];
-        if (!alreadyLinked) linkedTicketTotal++;
-        renderConversationTickets();
         if (sourceID && sourceAttached !== true) {
           handoff.existingTicket = ticket.id;
           handoffStatus.textContent = ['closed', 'resolved'].includes(ticket.status)
-            ? '关联工单已结束，本次引用未附上。' : '工单已关联，所选引用的附加结果未确认。';
+            ? '关联工单已结束，本次引用未附上。' : '工单已关联，当前未确认所选引用已附上。';
           handoffExistingTicket.hidden = false;
           confirmHandoff.hidden = true;
           handoffExistingTicket.focus();
           refreshConversationTickets();
           return;
         }
+        const alreadyLinked = linkedTickets.some(item => item.id === ticket.id);
+        linkedTickets = [{...ticket, message_id: handoff.messageID}, ...linkedTickets.filter(item => item.id !== ticket.id)];
+        if (!alreadyLinked) linkedTicketTotal++;
+        renderConversationTickets();
         closeHandoff(false);
         ticketScope = handoff.conversationID;
         showTicketDetail(ticket.id, handoff.opener);

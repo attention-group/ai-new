@@ -195,22 +195,19 @@ func (item *answerEvidenceItem) matchPassage(content string, raw json.RawMessage
 	}
 
 	item.Status = "changed"
-	excerpt := matchingEvidenceExcerpt(content, passage.Digest, start, end)
 	documentChanged := evidenceDigest(content) != passage.DocumentDigest
-	if excerpt == "" {
-		if !documentChanged {
-			return
-		}
+	if documentChanged {
+		// The original byte offset can now contain the same words under a different heading.
 		var found bool
 		start, end, found = relocateEvidencePassage(content, raw)
 		if !found {
 			return
 		}
-		excerpt = matchingEvidenceExcerpt(content, passage.Digest, start, end)
-		if excerpt == "" {
-			return
-		}
-		item.Relocated = true
+		item.Relocated = start != *passage.Start
+	}
+	excerpt := matchingEvidenceExcerpt(content, passage.Digest, start, end)
+	if excerpt == "" {
+		return
 	}
 
 	item.Status, item.Excerpt = "matched", excerpt
