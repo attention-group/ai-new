@@ -26,6 +26,7 @@ func TestPublicChatPersistsOnlyCompleteTurns(t *testing.T) {
 		CREATE TABLE users (id TEXT, username TEXT, role TEXT, name TEXT);
 		CREATE TABLE sessions (token TEXT, user_id TEXT, username TEXT, expires_at REAL);
 		CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, created_at REAL, updated_at REAL);
+		CREATE TABLE conversation_forks (conversation_id TEXT PRIMARY KEY, user_id TEXT, edition_id TEXT);
 		CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT, content TEXT, at REAL);
 		CREATE TABLE chat_turn_requests (user_id TEXT, request_id TEXT, conversation_id TEXT, fingerprint TEXT, owner TEXT,
 			lease_until REAL, response TEXT, PRIMARY KEY (user_id, request_id));

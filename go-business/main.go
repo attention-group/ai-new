@@ -70,6 +70,8 @@ func main() {
 	mux.HandleFunc("GET /public/api/conversation", chat.handleConversation)
 	mux.HandleFunc("GET /public/api/conversations", chat.handleConversationCollection)
 	mux.HandleFunc("POST /public/api/conversations", chat.handleConversationCollection)
+	mux.HandleFunc("GET /public/api/conversation/fork", chat.handleChatFork)
+	mux.HandleFunc("POST /public/api/conversation/fork", chat.handleChatFork)
 	mux.HandleFunc("POST /public/api/chat/feedback", chat.handleFeedback)
 	mux.HandleFunc("POST /public/api/chat/handoff", chat.handleHandoff)
 	mux.HandleFunc("POST /public/api/chat", func(w http.ResponseWriter, r *http.Request) {

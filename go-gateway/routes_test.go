@@ -91,6 +91,8 @@ func TestGoMigrationRoutes(t *testing.T) {
 		{"GET", "/api/conversation", "go:/public/api/conversation"},
 		{"GET", "/api/conversations", "go:/public/api/conversations"},
 		{"POST", "/api/conversations", "go:/public/api/conversations"},
+		{"GET", "/api/conversation/fork?conversation_id=c&message_id=a", "go:/public/api/conversation/fork"},
+		{"POST", "/api/conversation/fork", "go:/public/api/conversation/fork"},
 		{"POST", "/api/chat", "go:/public/api/chat"},
 		{"POST", "/api/chat/stream", "go:/public/api/chat/stream"},
 		{"POST", "/api/chat/feedback", "go:/public/api/chat/feedback"},

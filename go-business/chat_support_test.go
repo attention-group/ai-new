@@ -161,6 +161,7 @@ func supportChatFixture(t *testing.T) (publicChat, *sql.DB) {
 		CREATE TABLE users (id TEXT, username TEXT, role TEXT, name TEXT);
 		CREATE TABLE sessions (token TEXT, user_id TEXT, username TEXT, expires_at REAL);
 		CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, created_at REAL, updated_at REAL);
+		CREATE TABLE conversation_forks (conversation_id TEXT PRIMARY KEY, user_id TEXT, edition_id TEXT);
 		CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT, content TEXT, at REAL);
 		CREATE TABLE tried_steps (id TEXT PRIMARY KEY, user_id TEXT, step TEXT, at REAL);
 		CREATE TABLE tickets (id TEXT PRIMARY KEY, dedup_key TEXT UNIQUE, user_id TEXT, user_name TEXT,
