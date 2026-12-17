@@ -57,6 +57,7 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
       set(value){this.position=Math.max(0,Math.min(value,this.scrollHeight-this.clientHeight));},
     },
   });
+  const historyOpens=[];
   const calls=[], timers=[], timeouts=[], browser=new Element(), storage=new Map([
     ['token','test-token'],['user',JSON.stringify({id:'u',name:'客户',role:'customer'})],
   ]);
@@ -92,9 +93,17 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
     },
   });
   const scripts=[...html.matchAll(/<script(?: src="([^"]+)")?>([\s\S]*?)<\/script>/g)];
-  assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),['/assets/chat-recovery.js','/assets/knowledge-links.js']);
-  for (const [,src,inline] of scripts) vm.runInContext(src?fs.readFileSync(path.join(root,src.replace('/assets/','')),'utf8'):inline,context,{filename:src||'index-inline.js'});
-  return {elements,calls,browser,navigator,timers,timeouts,storage,chatScroll,fillAndSend:context.fillAndSend,get reloads(){return reloads;},
+  assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),[
+    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js',
+  ]);
+  for (const [,src,inline] of scripts) {
+    if (src === '/assets/chat-history-workspace.js') {
+      context.createChatHistoryWorkspace = () => ({open(){},openAt(_,anchor){historyOpens.push(anchor);},close(){}});
+    } else {
+      vm.runInContext(src?fs.readFileSync(path.join(root,src.replace('/assets/','')),'utf8'):inline,context,{filename:src||'index-inline.js'});
+    }
+  }
+  return {elements,calls,browser,navigator,timers,timeouts,storage,chatScroll,historyOpens,fillAndSend:context.fillAndSend,openHistoryMessage:context.openHistoryMessage,get reloads(){return reloads;},
     async retry(){assert.ok(timers.length);timers.shift()();await settle();}};
 }
 const reads = calls => calls.filter(x=>x.url.startsWith('/api/conversation?'));
@@ -1123,6 +1132,67 @@ test('creating and switching conversations isolates history, drafts and newly se
   assert.match(e.chatLog.textContent, /第一条会话原文/);
   assert.doesNotMatch(e.chatLog.textContent, /第二条会话的新问题/);
   assert.equal(e.msgInput.value, '第一条会话草稿');
+});
+
+test('opening a history result selects its conversation and exact message while preserving the other draft', async () => {
+  const first = [{id:'first-q',role:'user',content:'正在编辑另一件事'}];
+  const later = [
+    {id:'old-q',role:'user',content:'旧报错 E201'},
+    {id:'target-a',role:'assistant',question_message_id:'old-q',content:'检查共享目录'},
+    {id:'latest-q',role:'user',content:'最近询问'},
+  ];
+  const {elements:e, calls, openHistoryMessage} = page((url) => {
+    if (url === '/api/conversations') return json({conversations:[{id:'first',title:'当前'}, {id:'second',title:'排查'}]});
+    if (url.startsWith('/api/conversation?')) {
+      const id = new URLSearchParams(url.split('?')[1]).get('conversation_id');
+      const messages = id === 'first' ? first : later;
+      return json({messages,total:messages.length,conversation_id:id,history_revision:id});
+    }
+    if (url.startsWith('/api/tickets?conversation_id=')) return json({tickets:[],total:0});
+    return null;
+  });
+  await settle();
+  e.msgInput.value = '当前未发送的草稿';
+  assert.equal(typeof openHistoryMessage, 'function');
+  openHistoryMessage('second','target-a','排查');
+  await settle();
+  assert.equal(e.conversationSelect.value, 'second');
+  const selected = e.chatLog.querySelectorAll('.msg').map(node => node.querySelector('.body') || node)
+    .find(node => node['data-history-target'] === 'true');
+  assert.ok(selected?.focused);
+  assert.match(selected.textContent, /检查共享目录/);
+  assert.equal(calls.some(call => call.url === '/api/chat'), false);
+  await e.conversationList.children[0].emit('click');
+  assert.equal(e.msgInput.value, '当前未发送的草稿');
+});
+
+
+test('the answer history entry stays closed while a newer reply is in flight', async () => {
+  let finishReply;
+  const reply = new Promise(resolve => { finishReply = resolve; });
+  const rows = [
+    {id:'previous-user',role:'user',content:'之前的问题'},
+    {id:'previous-answer',role:'assistant',content:'之前保存的解法'},
+  ];
+  const {elements:e, historyOpens} = page(url => {
+    if (url === '/api/conversations') return json({conversations:[{id:'first',title:'排查'}]});
+    if (url.startsWith('/api/conversation?')) {
+      return json({messages:rows,total:rows.length,conversation_id:'first',history_revision:'first'});
+    }
+    if (url === '/api/chat') return reply;
+  });
+  await settle();
+  const answerButton = e.chatLog.querySelector('.answer-save-history');
+  e.msgInput.value = '正在提交的下一问';
+  await e.sendBtn.emit('click');
+  assert.equal(answerButton.disabled, true);
+  await answerButton.emit('click');
+  assert.equal(historyOpens.length, 0);
+  finishReply(json({reply:'继续排查', sources:[], trace:[]}));
+  await settle();
+  assert.equal(answerButton.disabled, false);
+  await answerButton.emit('click');
+  assert.equal(historyOpens[0]?.message_id, 'previous-answer');
 });
 
 test('customer can open a ticket and read its description, evidence and replies', async () => {

@@ -204,6 +204,25 @@
       color: var(--text); box-shadow: -12px 0 44px #172f2930;
     }
     .ticket-drawer[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+    .history-workspace[open] { grid-template-rows: auto minmax(0, 1fr); }
+    .history-tabs { border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 12px; }
+    .history-tabs button[aria-pressed="true"] { border-color: var(--primary); color: var(--primary); background: #e6f3e9; }
+    .history-search input { min-width: 0; flex: 1 1 170px; }
+    .history-list, .history-context-list { display: grid; gap: 10px; margin: 12px 0; list-style: none; }
+    .history-result, .history-message {
+      display: grid; gap: 6px; padding: 11px 12px; min-width: 0;
+      background: white; border: 1px solid var(--border); border-radius: 10px;
+    }
+    .history-result > button { justify-self: start; }
+    .history-meta { font-size: 12px; color: var(--muted); }
+    .history-excerpt { white-space: pre-wrap; line-height: 1.5; font-size: 14px; }
+    .history-message-match { border-color: var(--primary); background: #eff8f1; }
+    .history-context h3 { margin-top: 12px; font-size: 16px; }
+    .history-note {
+      display: block; width: 100%; min-height: 72px; margin: 6px 0 10px;
+      resize: vertical; border: 1px solid var(--border); border-radius: 8px; padding: 8px; font: inherit;
+    }
+    .history-workspace :focus-visible, [data-history-target="true"] { outline: 2px solid var(--primary); outline-offset: 3px; }
     .ticket-drawer::backdrop { background: #152d2673; }
     .drawer-head, .ticket-toolbar, .ticket-detail-header {
       display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
@@ -457,6 +476,7 @@
         <h1>智能客服</h1>
         <div class="header-actions">
           <button class="ticket-control ticket-primary" id="createConversation" type="button">新建会话</button>
+          <button class="ticket-control" id="openHistoryWorkspace" type="button" aria-haspopup="dialog" aria-controls="historyWorkspace">排查记录</button>
           <button class="ticket-control mobile-tickets" id="openMobileTickets" type="button">我的工单</button>
           <button class="ticket-control" id="logoutBtn" type="button" aria-label="退出登录">退出</button>
         </div>
@@ -543,6 +563,8 @@
     </main>
   </div>
 
+  <dialog class="ticket-drawer history-workspace" id="historyWorkspace"></dialog>
+
   <dialog class="ticket-drawer" id="ticketDrawer" aria-labelledby="ticketDrawerTitle">
     <header class="drawer-head">
       <button class="ticket-control" id="backToTickets" type="button" hidden>返回列表</button>
@@ -602,6 +624,7 @@
 
   <script src="/assets/chat-recovery.js"></script>
   <script src="/assets/knowledge-links.js"></script>
+  <script src="/assets/chat-history-workspace.js"></script>
   <script>
     // ---- 登录守卫 ----
     const token = localStorage.getItem('token');
@@ -654,6 +677,7 @@
       wrap.querySelector('.bubble').textContent = text;
       log.appendChild(wrap);
       if (follow) scrollBottom();
+      return wrap;
     }
 
     function addAiContainer(follow = true) {
@@ -699,13 +723,23 @@
       const actions = document.createElement('div');
       actions.className = 'rating-actions';
       actions.setAttribute('role', 'group');
-      actions.setAttribute('aria-label', '评价回答或转人工');
+      actions.setAttribute('aria-label', '回答操作');
       const helpful = supportButton('满意', 'rating-helpful');
       const unhelpful = supportButton('不满意', 'rating-unhelpful');
       const handoff = supportButton(suggestHandoff ? '建议转人工' : '转人工', 'answer-handoff');
       handoff.setAttribute('aria-controls', 'handoffPanel');
       handoff.addEventListener('click', () => showHandoff({question, messageID: message.id}, handoff));
-      actions.replaceChildren(helpful, unhelpful, handoff);
+      const saveHistory = supportButton('保存排查', 'answer-save-history');
+      const answerConversationID = conversationID;
+      saveHistory.setAttribute('aria-haspopup', 'dialog');
+      saveHistory.disabled = !canOpenHistoryWorkspace();
+      saveHistory.addEventListener('click', () => {
+        if (!canOpenHistoryWorkspace()) return;
+        historyWorkspace.openAt(saveHistory, {
+          conversation_id: answerConversationID || conversationID, message_id: message.id,
+        });
+      });
+      actions.replaceChildren(helpful, unhelpful, handoff, saveHistory);
 
       const details = document.createElement('div');
       details.className = 'rating-details';
@@ -829,16 +863,22 @@
     let activeTicket;
     let ticketPoll;
 
-    async function ticketRequestJSON(path, body, timeout = 12000) {
-      const headers = { Authorization: 'Bearer ' + token };
-      const options = { headers, signal: AbortSignal.timeout(timeout) };
-      if (body) {
+    function ticketRequestJSON(path, body, timeout = 12000) {
+      return sessionRequestJSON(path, {method: body ? 'POST' : 'GET', data: body, timeout});
+    }
+
+    async function sessionRequestJSON(path, {method = 'GET', data: payload, signal, timeout = 12000} = {}) {
+      const headers = {Authorization: 'Bearer ' + token};
+      const deadline = AbortSignal.timeout(timeout);
+      const options = {headers, signal: signal ? AbortSignal.any([signal, deadline]) : deadline, cache: 'no-store'};
+      if (method !== 'GET') options.method = method;
+      if (payload !== undefined) {
         headers['Content-Type'] = 'application/json';
-        options.method = 'POST';
-        options.body = JSON.stringify(body);
+        options.body = JSON.stringify(payload);
       }
       const res = await fetch(path, options);
       if (res.status === 401) requireRelogin('登录已失效，请重新登录。');
+      if (res.status === 204) return {};
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const message = typeof data.detail === 'string' ? data.detail : data.error;
@@ -1448,6 +1488,9 @@
       return (s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
+    const historyMessageTargets = new Map();
+    let requestedHistoryJump = null;
+    let historyFocusedTarget = null;
     let renderedHistory = null;
     let latestSupportQuestion = null;
 
@@ -1460,6 +1503,8 @@
     let pageActive = true;
     let loginRequired = false;
     const canUseSession = () => pageActive && !loginRequired;
+    const canOpenHistoryWorkspace = () => canUseSession() && !recovery.sending && !activeHandoff?.sending &&
+      !creatingConversation && !loadingConversations;
 
     function showStatus(text) {
       if (loginRequired) return;
@@ -1478,6 +1523,10 @@
       createConversationButton.disabled = handoffSending || recovery.sending || loginRequired || creatingConversation || loadingConversations;
       openHandoffButton.disabled = recovery.sending || loginRequired || creatingConversation || loadingConversations;
       if (activeHandoff) confirmHandoff.disabled = openHandoffButton.disabled || activeHandoff.sending;
+      openHistoryWorkspaceButton.disabled = !canOpenHistoryWorkspace();
+      for (const button of log.querySelectorAll('.answer-save-history')) {
+        button.disabled = openHistoryWorkspaceButton.disabled;
+      }
       syncBtn.disabled = busy || loginRequired;
       document.getElementById('cancelHistory').hidden = !recovery.syncing;
     }
@@ -1485,6 +1534,7 @@
     function requireRelogin(message) {
       if (loginRequired) return;
       loginRequired = true;
+      historyWorkspace.close();
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       if (activeTicket) {
         ticketMessageStatus.textContent = ticketDrafts.get(activeTicket.id)?.value.trim()
@@ -1728,7 +1778,34 @@
       renderConversations();
     }
 
-    function switchConversation(id) {
+    function showHistoricalTarget() {
+      if (requestedHistoryJump?.conversationID !== conversationID) return false;
+      const target = historyMessageTargets.get(requestedHistoryJump.messageID);
+      if (!target) return false;
+      requestedHistoryJump = null;
+      historyFocusedTarget?.setAttribute('data-history-target', 'false');
+      historyFocusedTarget = target;
+      target.setAttribute('data-history-target', 'true');
+      target.setAttribute('tabindex', '-1');
+      target.scrollIntoView({block: 'center', inline: 'nearest'});
+      target.focus({preventScroll: true});
+      updateJumpLatest();
+      return true;
+    }
+
+    function openHistoryMessage(id, messageID, title) {
+      if (!canOpenHistoryWorkspace()) return;
+      const jump = {conversationID: id, messageID};
+      if (id === conversationID) {
+        requestedHistoryJump = jump;
+        if (!showHistoricalTarget()) recovery.sync();
+        return;
+      }
+      if (!conversations.some(item => item.id === id)) conversations.unshift({id, title});
+      switchConversation(id, jump);
+    }
+
+    function switchConversation(id, historyJump = null) {
       if (!canUseSession() || activeHandoff?.sending || recovery.sending || creatingConversation || id === conversationID) {
         conversationSelect.value = conversationID;
         return;
@@ -1741,6 +1818,9 @@
         uncertain: recovery.uncertain, retained: [...uncertainTexts.children],
       });
       conversationID = id;
+      requestedHistoryJump = historyJump;
+      historyMessageTargets.clear();
+      historyFocusedTarget = null;
       const draft = conversationDrafts.get(id);
       input.value = draft?.input || '';
       autoResize();
@@ -1783,6 +1863,7 @@
 
     const consultEdition = document.getElementById('consultEdition');
     const consultationProducts = new Map();
+    const historyEditionLabels = new Map();
     const productQuestions = document.getElementById('productQuestions');
     const supportQuestions = {
       PostgreSQL: ['如何用 pg_dump 备份数据库？', '升级前如何用 pg_upgrade 检查兼容性？', '怎么查看当前活跃的数据库连接？'],
@@ -1835,6 +1916,7 @@
         const {items} = await response.json();
         for (const item of items) {
           const label = item.product ? item.product + ' · ' + item.version : '待关联产品 · ' + item.version;
+          if (item.edition_id) historyEditionLabels.set(item.edition_id, label);
           const line = document.createElement('li');
           const expiry = new Date(item.expires_at * 1000).toLocaleDateString();
           line.textContent = label + '（' + (item.can_ask ? '可咨询' : '不可咨询') +
@@ -1898,12 +1980,17 @@
               && JSON.stringify(message.sources) === JSON.stringify(previous.sources);
           });
         const firstNewMessage = canReuse ? renderedHistory.length : 0;
-        if (firstNewMessage === messages.length) return;
+        if (firstNewMessage === messages.length) {
+          showHistoricalTarget();
+          return;
+        }
         const previousTop = chatScroll.scrollTop;
         const atBottom = isAtBottom();
         if (!canReuse) {
           log.replaceChildren();
           answerTicketSlots.clear();
+          historyMessageTargets.clear();
+          historyFocusedTarget = null;
         }
         const questions = new Map(messages.filter(message => message.role === 'user' && message.id)
           .map(message => [message.id, message.content]));
@@ -1911,15 +1998,18 @@
         for (const message of messages.slice(firstNewMessage)) {
           if (message.role === 'user') {
             question = message.content;
-            addUserMsg(message.content, false);
+            const body = addUserMsg(message.content, false);
+            if (message.id) historyMessageTargets.set(message.id, body);
           } else if (message.role === 'assistant') {
             const body = addAiContainer(false);
+            if (message.id) historyMessageTargets.set(message.id, body);
             addBubble(body, message.content);
             addSources(body, message.sources, false);
             addAnswerFeedback(body, message, questions.get(message.question_message_id) ?? question);
           }
         }
         renderedHistory = messages;
+        if (showHistoricalTarget()) return;
         if (atBottom) scrollBottom();
         else {
           chatScroll.scrollTop = previousTop;
@@ -1929,10 +2019,30 @@
       onStatus: showStatus,
       onBusy: updateControls,
     });
+    const openHistoryWorkspaceButton = document.getElementById('openHistoryWorkspace');
+    const isHistorySessionActive = () => canUseSession() && localStorage.getItem('token') === token;
+    const historyWorkspace = createChatHistoryWorkspace({
+      dialog: document.getElementById('historyWorkspace'),
+      request: async (path, options) => {
+        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+        const data = await sessionRequestJSON(path, options);
+        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+        return data;
+      },
+      openMessage: openHistoryMessage,
+      openSource: showSource,
+      editionLabel: id => historyEditionLabels.get(id),
+      isActive: isHistorySessionActive,
+    });
+    openHistoryWorkspaceButton.addEventListener('click', () => {
+      if (canOpenHistoryWorkspace()) historyWorkspace.open(openHistoryWorkspaceButton);
+    });
+
     syncBtn.addEventListener('click', () => { recovery.sync(); refreshConversationTickets(); });
     document.getElementById('cancelHistory').addEventListener('click', () => recovery.cancelSync());
     window.addEventListener('pagehide', () => {
       pageActive = false;
+      historyWorkspace.close();
       clearTimeout(ticketPoll);
       recovery.cancelSync();
     });
