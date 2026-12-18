@@ -101,6 +101,7 @@
     .ticket-queue-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 12px; font-size: 12px; }
     .ticket-queue-tools select { padding: 6px; border: 1px solid var(--border); border-radius: 7px; background: white; color: var(--text); }
     .queue-check { display: inline-flex; align-items: center; gap: 5px; }
+    .queue-check:has(input:disabled) { color: #596377; }
     .ti-waiting { display: block; color: #87521b; font-size: 12px; font-weight: 650; }
     .ticket-queue-pages { justify-content: space-between; border-top: 1px solid var(--border); }
     .ticket-queue-pages button { padding: 5px 9px; }
@@ -121,12 +122,19 @@
     .ticket-item .ti-desc, .ticket-item .ti-meta { display: block; overflow-wrap: anywhere; }
     .ticket-item .ti-meta { font-size: 12px; color: var(--muted-2); }
     .ticket-item .ti-meta.customer-reply { color: var(--primary); font-weight: 650; }
+    .ti-resolution-feedback {
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+      overflow-wrap: anywhere; margin-top: 4px; font-size: 12px; line-height: 1.5; color: #596377;
+    }
     .status {
       font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 20px; flex-shrink: 0;
     }
     .status.open { background: var(--warn-soft); color: var(--warn); }
     .status.in_progress { background: var(--primary-soft); color: var(--primary); }
     .status.resolved { background: var(--ok-soft); color: var(--ok); }
+    .status.awaiting_confirmation { background: var(--warn-soft); color: #845012; }
+    .status.reopened { background: var(--danger-soft); color: #9f2433; }
+    .status.confirmed { background: var(--ok-soft); color: #24654a; }
 
     /* 工单详情 */
     .detail { overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 18px; }
@@ -158,6 +166,25 @@
     .btn-primary:disabled { opacity: .6; cursor: not-allowed; transform: none; }
     .btn-ghost { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
     .btn-ghost:hover { border-color: var(--ok); color: var(--ok); }
+    .resolution-card { border-inline-start: 3px solid var(--primary); }
+    .resolution-card .c-title { color: var(--text); display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .resolution-card .c-body { overflow-wrap: anywhere; }
+    .resolution-card .reply-actions { flex-wrap: wrap; }
+    .resolution-card .resolution-context { background: var(--surface-2); border-radius: 8px; padding: 10px 12px; }
+    .resolution-history { border-top: 1px solid var(--border); padding-top: 12px; }
+    .resolution-history summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+    .resolution-history ol { list-style: none; margin-top: 10px; }
+    .resolution-history li + li { padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--border); }
+    .resolution-card .resolution-field { display: grid; gap: 5px; }
+    .resolution-card .resolution-field label { font-size: 14px; font-weight: 600; }
+    .resolution-card textarea { min-height: 76px; font-size: 16px; }
+    .resolution-card textarea[aria-invalid="true"] { border-color: var(--danger); }
+    .resolution-card .resolution-count { justify-self: end; }
+    .resolution-card .resolution-count[data-over-limit="true"] { color: #9f2433; }
+    .resolution-card .btn:focus-visible, #resolutionOpen:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+    @media (max-width: 650px) {
+      .resolution-card .btn, #resolutionOpen { min-height: 44px; }
+    }
 
     /* 回复记录 */
     .replies { display: flex; flex-direction: column; gap: 12px; }
@@ -279,6 +306,8 @@
               <option value="open,transferred_human">待处理</option>
               <option value="in_progress">处理中</option>
               <option value="pending_confirm">待确认</option>
+              <option value="resolution:awaiting_confirmation">待客户确认</option>
+              <option value="resolution:reopened">方案未解决</option>
               <option value="resolved,closed">已结束</option>
             </select>
             <label class="queue-check"><input type="checkbox" id="queueAwaiting"> 待客服回复</label>
@@ -383,17 +412,23 @@
     });
 
     const STATUS_TEXT = { pending_confirm: '待确认', open: '待处理', in_progress: '处理中', resolved: '已解决', transferred_human: '已转人工', closed: '已关闭' };
+    const RESOLUTION_TEXT = {awaiting_confirmation: '等待客户确认', confirmed: '客户已确认解决', reopened: '客户已重新打开', closed: '工单已关闭'};
+    const RESOLUTION_QUEUE_STATES = {'resolution:awaiting_confirmation': 'awaiting_confirmation', 'resolution:reopened': 'reopened'};
+    const RESOLUTION_LIMIT = 1000;
     let tickets = [];
     let currentId = null;
+    let renderedTicket = null;
     let ticketSelection = 0;
     let queueLoad = 0;
     let queuePage = 1;
     const queueStatus = document.getElementById('queueStatus');
     const queueOrder = document.getElementById('queueOrder');
+    const queueOrderLabel = document.getElementById('queueOrderLabel');
     const queueAwaiting = document.getElementById('queueAwaiting');
     const queuePrev = document.getElementById('queuePrev');
     const queueNext = document.getElementById('queueNext');
     const replyDrafts = new Map();
+    const resolutionDrafts = new Map();
     const pendingTicketUpdates = new Set();
     let view = 'tickets';
     const views = {
@@ -446,7 +481,7 @@
       try {
         const selected = currentId;
         await loadTickets(queuePage);
-        if (selected && selected === currentId && view === 'tickets' && !pendingTicketUpdates.has(selected)) await selectTicket(selected);
+        if (selected && selected === currentId && view === 'tickets' && !pendingTicketUpdates.has(selected)) await selectTicket(selected, true);
       } catch (error) {
         adminStatus.textContent = error.message;
       }
@@ -463,10 +498,21 @@
     async function loadTickets(page = 1, resetSelection = false) {
       const load = ++queueLoad;
       const params = new URLSearchParams({page, page_size: 20});
+      const resolutionState = RESOLUTION_QUEUE_STATES[queueStatus.value];
+      queueAwaiting.disabled = Boolean(resolutionState);
+      if (resolutionState) queueAwaiting.checked = false;
+      queueOrder.hidden = queueOrderLabel.hidden = queueAwaiting.checked || Boolean(resolutionState);
       if (queueAwaiting.checked) params.set('awaiting_reply', '1');
-      else params.set('order', queueOrder.value || 'customer_reply_desc');
-      if (queueStatus.value) params.set('status', queueStatus.value);
-      const data = await adminRequest('/api/tickets?' + params);
+      else if (!resolutionState) params.set('order', queueOrder.value || 'customer_reply_desc');
+      if (resolutionState) params.set('resolution_state', resolutionState);
+      else if (queueStatus.value) params.set('status', queueStatus.value);
+      let data;
+      try {
+        data = await adminRequest('/api/tickets?' + params);
+      } catch (error) {
+        if (load !== queueLoad || view !== 'tickets') return;
+        throw error;
+      }
       if (load !== queueLoad || view !== 'tickets' || !authorized) return;
       if (page > 1 && data.pages < page) return loadTickets(Math.max(1, data.pages), resetSelection);
       queuePage = data.page || 1;
@@ -501,11 +547,7 @@
         if (view === 'tickets') adminStatus.textContent = error.message;
       }
     }
-    for (const control of [queueStatus, queueOrder]) control.addEventListener('change', () => changeQueue(1));
-    queueAwaiting.addEventListener('change', () => {
-      queueOrder.hidden = document.getElementById('queueOrderLabel').hidden = queueAwaiting.checked;
-      return changeQueue(1);
-    });
+    for (const control of [queueStatus, queueOrder, queueAwaiting]) control.addEventListener('change', () => changeQueue(1));
     queuePrev.addEventListener('click', () => changeQueue(queuePage - 1));
     queueNext.addEventListener('click', () => changeQueue(queuePage + 1));
 
@@ -539,15 +581,20 @@
         item.className = 'ticket-item' + (t.id === currentId ? ' active' : '');
         item.setAttribute('aria-current', t.id === currentId ? 'true' : 'false');
         const latest = latestCustomerMessage(t);
+        const state = t.resolution?.state;
+        const feedback = t.resolution?.decision_note;
+        const awaitingCustomer = state === 'awaiting_confirmation';
         item.innerHTML = `
           <span class="ti-top">
             <span class="ti-id">#${escapeHtml(t.id)}</span>
             <span class="ti-user">${escapeHtml(t.user_name)}</span>
             <span class="spacer"></span>
-            <span class="status ${escapeHtml(t.status)}">${escapeHtml(STATUS_TEXT[t.status] || t.status)}</span>
+            ${awaitingCustomer ? '' : `<span class="status ${escapeHtml(t.status)}">${escapeHtml(STATUS_TEXT[t.status] || t.status)}</span>`}
+            ${state && state !== 'closed' ? resolutionBadge(state) : ''}
           </span>
           <span class="ti-desc">${escapeHtml(t.description)}</span>
           <span class="ti-meta${latest ? ' customer-reply' : ''}">${latest ? '客户留言 · ' + formatTime(latest) : '提交 · ' + formatTime(t.created_at)}</span>
+          ${feedback ? `<span class="ti-resolution-feedback">方案反馈 · ${escapeHtml(feedback)}</span>` : ''}
           ${t.waiting_since ? `<span class="ti-waiting" title="${formatTime(t.waiting_since)}">${waitingLabel(t.waiting_since)}</span>` : ''}`;
         item.addEventListener('click', () => selectTicket(t.id));
         list.appendChild(item);
@@ -561,11 +608,14 @@
       const snapshot = tickets.find(t => t.id === id);
       if (!keepDetail) {
         if (snapshot) renderDetail(snapshot);
-        else document.getElementById('detailPane').textContent = '正在加载工单…';
+        else {
+          renderedTicket = null;
+          document.getElementById('detailPane').textContent = '正在加载工单…';
+        }
       }
       try {
         const {ticket} = await adminRequest('/api/tickets/' + encodeURIComponent(id));
-        if (selection === ticketSelection && view === 'tickets' && !pendingTicketUpdates.has(id)) renderDetail(ticket);
+        if (selection === ticketSelection && view === 'tickets' && !pendingTicketUpdates.has(id)) renderDetail(ticket, true);
       } catch (error) {
         if (selection !== ticketSelection || view !== 'tickets') return;
         adminStatus.textContent = error.message;
@@ -573,15 +623,28 @@
       }
     }
 
-    function renderDetail(t) {
+    function renderDetail(t, freshDetail = false) {
       const pane = document.getElementById('detailPane');
+      const active = renderedTicket?.ticket.id === t?.id ? document.activeElement : null;
+      const focusId = active?.id;
+      const caret = active?.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+      const historyOpen = renderedTicket?.ticket.id === t?.id && document.getElementById('resolutionHistory')?.open;
+      renderedTicket = t ? {ticket: t, freshDetail} : null;
       if (!t) {
         pane.innerHTML = '<div class="detail-empty">选择左侧工单查看详情</div>';
         return;
       }
       const canStart = t.status === 'open' || t.status === 'transferred_human';
       const canResolve = canStart || t.status === 'in_progress';
-      const replies = (t.reply_timeline?.items || t.replies || []).map(raw => {
+      const canDraft = t.status === 'resolved' || (t.status === 'closed' && t.resolution?.state === 'confirmed');
+      const awaitingCustomer = t.resolution?.state === 'awaiting_confirmation';
+      const busy = pendingTicketUpdates.has(t.id);
+      const revision = freshDetail ? t.resolution_revision : null;
+      const draft = resolutionDrafts.get(t.id);
+      if (draft?.needsFreshDetail && revision != null) draft.needsFreshDetail = false;
+      const messages = t.reply_timeline?.items || t.replies || [];
+      const latestCustomer = messages.filter(reply => reply?.source === 'customer').at(-1);
+      const replies = messages.map(raw => {
         const r = typeof raw === 'string' ? {replier: 'system', content: raw} : raw;
         if (!r) return '';
         const source = r.source === 'customer' ? 'customer' : r.source === 'system' || (!r.source && (!r.replier || r.replier === 'system')) ? 'system' : 'support';
@@ -601,7 +664,7 @@
         <div class="d-head">
           <span class="d-id">#${escapeHtml(t.id)}</span>
           <span class="spacer"></span>
-          <span class="status ${escapeHtml(t.status)}">${escapeHtml(STATUS_TEXT[t.status] || t.status)}</span>
+          <span class="status ${escapeHtml(awaitingCustomer ? 'awaiting_confirmation' : t.status)}">${escapeHtml(awaitingCustomer ? RESOLUTION_TEXT.awaiting_confirmation : STATUS_TEXT[t.status] || t.status)}</span>
         </div>
         <div class="d-title">${escapeHtml(t.description)}</div>
         <div class="card">
@@ -616,16 +679,18 @@
           <div class="c-title">工单留言</div>
           <div class="replies">${replies || '<div style="color:var(--muted-2);font-size:13px;">暂无回复</div>'}</div>
         </div>
+        ${renderLatestResolution(t.resolution, t.resolution_history, historyOpen)}
         <div class="card reply-area">
           ${canResolve ? '<label class="c-title" for="replyInput">回复客户</label><textarea id="replyInput" placeholder="输入回复内容…"></textarea>' : ''}
           <div class="reply-actions">
-            ${canResolve ? '<button class="btn btn-primary" id="sendReplyBtn">发送回复</button>' : ''}
-            ${canStart ? '<button class="btn btn-ghost" id="startTicketBtn">开始处理</button>' : ''}
-            ${canResolve ? '<button class="btn btn-ghost" id="resolveBtn">标记已解决</button>' : ''}
-            ${t.status === 'resolved' ? '<button class="btn btn-ghost" id="draftTicketBtn">打开知识草稿</button>' : ''}
+            ${canResolve ? `<button class="btn btn-primary" id="sendReplyBtn"${busy ? ' disabled' : ''}>发送回复</button>` : ''}
+            ${canStart ? `<button class="btn btn-ghost" id="startTicketBtn"${busy ? ' disabled' : ''}>开始处理</button>` : ''}
+            ${canResolve && !draft ? '<button type="button" class="btn btn-ghost" id="resolutionOpen">填写处理结果</button>' : ''}
+            ${canDraft ? '<button class="btn btn-ghost" id="draftTicketBtn">打开知识草稿</button>' : ''}
           </div>
           <p class="support-note support-status" id="ticketActionStatus" role="status"></p>
-        </div>`;
+        </div>
+        ${draft ? resolutionForm(latestCustomer) : ''}`;
 
       const replyInput = document.getElementById('replyInput');
       if (canResolve && replyInput) {
@@ -637,11 +702,201 @@
         if (content) return updateTicket(t, 'reply', {content});
       });
       document.getElementById('startTicketBtn')?.addEventListener('click', () => updateTicket(t, 'status', {status: 'in_progress'}));
-      document.getElementById('resolveBtn')?.addEventListener('click', () => updateTicket(t, 'status', {status: 'resolved'}));
-      if (t.status === 'resolved') {
+      const openResolution = document.getElementById('resolutionOpen');
+      if (openResolution) {
+        openResolution.disabled = revision == null || busy;
+        openResolution.addEventListener('click', () => {
+          if (!authorized || openResolution.disabled) return;
+          resolutionDrafts.set(t.id, {summary: '', verification: '', revision});
+          renderDetail(t, freshDetail);
+          document.getElementById('resolutionSummary').focus();
+        });
+      }
+      if (draft) bindResolutionForm(t, canResolve, revision, draft);
+      if (canDraft) {
         const button = document.getElementById('draftTicketBtn');
         const status = document.getElementById('ticketActionStatus');
         button.addEventListener('click', () => support.openFromTicket(t.id, button, status));
+      }
+      if (['replyInput', 'resolutionSummary', 'resolutionVerification'].includes(focusId)) {
+        const restored = document.getElementById(focusId);
+        restored?.focus({preventScroll: true});
+        if (restored && caret) restored.setSelectionRange(...caret);
+      }
+    }
+
+    function resolutionBadge(state) {
+      return RESOLUTION_TEXT[state] ? `<span class="status ${escapeHtml(state)}">${escapeHtml(RESOLUTION_TEXT[state])}</span>` : '';
+    }
+
+    function renderResolutionContent(resolution) {
+      const byline = [resolution.replier, resolution.at ? formatTime(resolution.at) : ''].filter(Boolean).join(' · ');
+      return `
+        ${byline ? `<p class="support-note">${escapeHtml(byline)}</p>` : ''}
+        <p class="c-body">${escapeHtml(resolution.summary)}</p>
+        ${resolution.verification ? `<div><p class="support-note">验证步骤</p><p class="c-body">${escapeHtml(resolution.verification)}</p></div>` : ''}
+        ${resolution.decision_note ? `<div><p class="support-note">客户反馈</p><p class="c-body">${escapeHtml(resolution.decision_note)}</p></div>` : ''}`;
+    }
+
+    function renderLatestResolution(resolution, history = [], historyOpen = false) {
+      if (!resolution) return '';
+      const previous = (history || []).filter(item => item.id !== resolution.id);
+      return `
+        <section class="card resolution-card reply-area" id="latestResolution" aria-labelledby="latestResolutionTitle">
+          <h2 class="c-title" id="latestResolutionTitle">最近发送的处理结果
+            ${resolutionBadge(resolution.state)}
+          </h2>
+          ${renderResolutionContent(resolution)}
+          ${previous.length ? `
+            <details class="resolution-history" id="resolutionHistory"${historyOpen ? ' open' : ''}>
+              <summary>历史处理结果（${previous.length}）</summary>
+              <ol>${previous.map(item => `<li class="reply-area">${resolutionBadge(item.state)}${renderResolutionContent(item)}</li>`).join('')}</ol>
+            </details>` : ''}
+        </section>`;
+    }
+
+    function resolutionForm(latestCustomer) {
+      return `
+        <form class="card resolution-card reply-area" id="resolutionForm" aria-labelledby="resolutionTitle">
+          <h2 class="c-title" id="resolutionTitle">处理结果</h2>
+          <p class="support-note" id="resolutionAudience">客户会在工单中看到以下内容，并可确认解决或重新打开工单。</p>
+          ${latestCustomer ? `<div class="resolution-context"><p class="support-note">最近客户留言${latestCustomer.at ? ' · ' + formatTime(latestCustomer.at) : ''}</p><p class="c-body">${escapeHtml(latestCustomer.content)}</p></div>` : ''}
+          <div class="resolution-field">
+            <label for="resolutionSummary">处理说明（必填）</label>
+            <textarea id="resolutionSummary" required aria-describedby="resolutionAudience resolutionSummaryCount"></textarea>
+            <small class="support-note resolution-count" id="resolutionSummaryCount"></small>
+          </div>
+          <div class="resolution-field">
+            <label for="resolutionVerification">验证步骤（选填）</label>
+            <textarea id="resolutionVerification" aria-describedby="resolutionVerificationCount"></textarea>
+            <small class="support-note resolution-count" id="resolutionVerificationCount"></small>
+          </div>
+          <p id="resolutionStatus" class="support-note support-status" role="status"></p>
+          <div class="reply-actions">
+            <button class="btn btn-ghost" type="button" id="resolutionReload" hidden>读取最新工单</button>
+            <button class="btn btn-ghost" type="button" id="resolutionReviewed" hidden>已读最新工单</button>
+            <button class="btn btn-primary" type="submit" id="resolutionSubmit">发送给客户确认</button>
+          </div>
+        </form>`;
+    }
+
+    function bindResolutionForm(ticket, canResolve, revision, draft) {
+      const id = ticket.id;
+      const node = key => document.getElementById(key);
+      const summary = node('resolutionSummary');
+      const verification = node('resolutionVerification');
+      const submit = node('resolutionSubmit');
+      const status = node('resolutionStatus');
+      const reload = node('resolutionReload');
+      const reviewed = node('resolutionReviewed');
+      summary.value = draft.summary;
+      verification.value = draft.verification;
+      function controls() {
+        const busy = pendingTicketUpdates.has(id);
+        const stale = revision != null && draft.revision !== revision;
+        const canReview = canResolve && stale && !draft.needsFreshDetail && !draft.attempt;
+        const readOnly = busy || Boolean(draft.attempt) || !canResolve;
+        summary.readOnly = verification.readOnly = readOnly;
+        const counts = [[summary, 'resolutionSummaryCount'], [verification, 'resolutionVerificationCount']].map(([input, counter]) => {
+          const length = Array.from(input.value).length;
+          const tooLong = length > RESOLUTION_LIMIT;
+          node(counter).textContent = `${length} / ${RESOLUTION_LIMIT} 字${tooLong ? '（已超出）' : ''}`;
+          node(counter).setAttribute('data-over-limit', String(tooLong));
+          input.setAttribute('aria-invalid', String(tooLong));
+          return length;
+        });
+        reload.hidden = !draft.needsFreshDetail || !authorized || busy;
+        reviewed.hidden = !canReview || !authorized || busy;
+        submit.textContent = draft.attempt && !busy ? '重试发送' : '发送给客户确认';
+        submit.disabled = !authorized || busy || (!draft.attempt &&
+          (!canResolve || revision == null || draft.needsFreshDetail || stale || !summary.value.trim() || counts.some(length => length > RESOLUTION_LIMIT)));
+        status.setAttribute('aria-busy', String(busy));
+        status.textContent = busy ? (draft.attempt ? '正在发送…' : '正在保存工单…') :
+          draft.attempt ? '暂时无法确认是否已发送。可重试同一次发送。' :
+          draft.needsFreshDetail ? '工单已更新。请读取最新工单，草稿已保留。' :
+          !canResolve ? '工单已进入其他状态，草稿仍保留。' :
+          canReview ? '工单已更新。请读完最新内容后确认，草稿已保留。' : draft.message || '';
+      }
+      for (const [input, key] of [[summary, 'summary'], [verification, 'verification']]) {
+        input.addEventListener('input', () => {
+          if (!input.readOnly) draft[key] = input.value;
+          controls();
+        });
+      }
+      reload.addEventListener('click', () => selectTicket(id, true));
+      reviewed.addEventListener('click', () => {
+        draft.revision = revision;
+        controls();
+        (submit.disabled ? summary : submit).focus();
+      });
+      node('resolutionForm').addEventListener('submit', event => {
+        event.preventDefault();
+        controls();
+        if (submit.disabled) return;
+        if (!draft.attempt) {
+          draft.summary = summary.value;
+          draft.verification = verification.value;
+          const crypto = window.crypto;
+          const request_id = crypto.randomUUID?.() ||
+            Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+          draft.attempt = {request_id, revision, summary: draft.summary.trim(), verification: draft.verification.trim()};
+        }
+        return sendResolution(ticket, draft, controls);
+      });
+      controls();
+    }
+
+    async function sendResolution(previous, draft, controls) {
+      const id = previous.id;
+      const path = '/api/tickets/' + encodeURIComponent(id) + '/resolution';
+      const active = () => currentId === id && view === 'tickets';
+      const otherButtons = ['sendReplyBtn', 'startTicketBtn'].map(key => document.getElementById(key)).filter(Boolean);
+      pendingTicketUpdates.add(id);
+      otherButtons.forEach(button => { button.disabled = true; });
+      controls();
+      let ticket;
+      let conflict = false;
+      try {
+        ({ticket} = await adminRequest(path, {method: 'POST', data: draft.attempt}));
+        if (ticket?.id !== id || !ticket.resolution) throw new Error('发送结果未确认');
+        resolutionDrafts.delete(id);
+      } catch (error) {
+        ticket = null;
+        conflict = error.status === 409;
+        if (conflict) {
+          draft.revision = null;
+          draft.needsFreshDetail = true;
+        }
+        if (error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) {
+          draft.attempt = null;
+          draft.message = conflict ? '' : error.message;
+        }
+      } finally {
+        pendingTicketUpdates.delete(id);
+        otherButtons.forEach(button => { button.disabled = false; });
+      }
+      if (active()) {
+        ++ticketSelection;
+        if (ticket) {
+          renderDetail({...ticket, handoff_edition: ticket.handoff_edition ?? previous.handoff_edition}, true);
+          document.getElementById('ticketActionStatus').textContent = '处理结果已发送。';
+        } else if (renderedTicket?.ticket.id === id) {
+          renderDetail(renderedTicket.ticket, renderedTicket.freshDetail && !conflict);
+        }
+        if (authorized && (conflict || renderedTicket?.ticket.id !== id)) {
+          await selectTicket(id, true);
+          if (active()) {
+            const button = document.getElementById('resolutionReviewed');
+            if (button && !button.hidden) button.focus();
+          }
+        }
+      }
+      if (ticket && view === 'tickets') {
+        try {
+          await loadTickets(queuePage);
+        } catch (error) {
+          adminStatus.textContent = error.message;
+        }
       }
     }
 
@@ -652,29 +907,39 @@
       pendingTicketUpdates.add(id);
       status.textContent = '正在保存…';
       status.setAttribute('aria-busy', 'true');
-      const buttons = ['sendReplyBtn', 'startTicketBtn', 'resolveBtn'].map(key => document.getElementById(key)).filter(Boolean);
+      const buttons = ['sendReplyBtn', 'startTicketBtn', 'resolutionOpen', 'resolutionSubmit'].map(key => document.getElementById(key)).filter(Boolean);
+      const disabled = buttons.map(button => button.disabled);
       buttons.forEach(button => { button.disabled = true; });
+      let ticket;
       let errorMessage = '';
       try {
-        const {ticket} = await adminRequest('/api/tickets/' + operation, {method: 'POST', data: {ticket_id: id, ...fields}});
+        ({ticket} = await adminRequest('/api/tickets/' + operation, {method: 'POST', data: {ticket_id: id, ...fields}}));
         if (operation === 'reply' && replyDrafts.get(id)?.trim() === fields.content) replyDrafts.delete(id);
-        if (currentId === id && view === 'tickets') {
-          renderDetail({...ticket, handoff_edition: ticket.handoff_edition ?? previous.handoff_edition});
-        }
-        await loadTickets(queuePage, Boolean(queueAwaiting.checked));
       } catch (error) {
         errorMessage = error.message;
-        status.textContent = errorMessage;
       } finally {
         pendingTicketUpdates.delete(id);
         status.setAttribute('aria-busy', 'false');
-        buttons.forEach(button => { button.disabled = false; });
+        buttons.forEach((button, index) => { button.disabled = disabled[index]; });
       }
-      if (!previous.handoff_edition && currentId === id && view === 'tickets' && !pendingTicketUpdates.has(id)) {
-        await selectTicket(id, true);
-        if (errorMessage && currentId === id && view === 'tickets' && !pendingTicketUpdates.has(id)) {
-          document.getElementById('ticketActionStatus').textContent = errorMessage;
+      if (ticket) {
+        if (currentId === id && view === 'tickets') {
+          ++ticketSelection;
+          renderDetail({...ticket, handoff_edition: ticket.handoff_edition ?? previous.handoff_edition});
         }
+        try {
+          await loadTickets(queuePage, Boolean(queueAwaiting.checked));
+        } catch (error) {
+          errorMessage = error.message;
+        }
+      }
+      if (authorized && (!previous.handoff_edition || ticket || resolutionDrafts.has(id)) &&
+          currentId === id && view === 'tickets' && !pendingTicketUpdates.has(id)) {
+        await selectTicket(id, true);
+      }
+      if (errorMessage && currentId === id && view === 'tickets' && !pendingTicketUpdates.has(id)) {
+        const currentStatus = document.getElementById('ticketActionStatus');
+        if (currentStatus) currentStatus.textContent = errorMessage;
       }
     }
 

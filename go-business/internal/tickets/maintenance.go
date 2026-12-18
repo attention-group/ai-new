@@ -9,9 +9,10 @@ import (
 )
 
 var (
-	ErrCustomerReplyClosed   = errors.New("当前工单状态下无法留言")
-	ErrCustomerReopenState   = errors.New("仅已解决的工单可以重新打开，请刷新工单")
-	ErrCustomerReplyConflict = errors.New("这条留言已提交，请刷新工单")
+	ErrCustomerReplyClosed        = errors.New("当前工单状态下无法留言")
+	ErrCustomerReopenState        = errors.New("仅已解决的工单可以重新打开，请刷新工单")
+	ErrCustomerResolutionRequired = errors.New("请刷新工单并回应当前方案")
+	ErrCustomerReplyConflict      = errors.New("这条留言已提交，请刷新工单")
 )
 
 func (w *Writer) CustomerReply(ctx context.Context, id, owner, requestID, content string, reopen bool) error {
@@ -33,7 +34,7 @@ func (w *Writer) CustomerReply(ctx context.Context, id, owner, requestID, conten
 	for _, item := range ticket.Replies {
 		reply, ok := item.(map[string]any)
 		if ok && reply["source"] == "customer" && reply["request_id"] == requestID {
-			if reply["content"] == content && (reply["reopen"] == true) == reopen {
+			if reply["kind"] != resolutionDecisionKind && reply["content"] == content && (reply["reopen"] == true) == reopen {
 				return nil
 			}
 			return ErrCustomerReplyConflict
@@ -44,6 +45,9 @@ func (w *Writer) CustomerReply(ctx context.Context, id, owner, requestID, conten
 	if reopen {
 		if status != StatusResolved {
 			return ErrCustomerReopenState
+		}
+		if proposal := ticket.latestResolution(); proposal != nil && proposal["state"] == resolutionPending {
+			return ErrCustomerResolutionRequired
 		}
 		reply["reopen"] = true
 		if err := writeTransition(ctx, tx, ticket, StatusOpen, CleanOperator(ticket.UserName), reply); err != nil {

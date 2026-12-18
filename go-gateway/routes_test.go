@@ -85,6 +85,8 @@ func TestGoMigrationRoutes(t *testing.T) {
 		{"GET", "/api/tickets/T-1/transfer-decision", "go:/public/api/tickets/T-1/transfer-decision"},
 		{"POST", "/api/tickets/reply", "go:/public/api/tickets/reply"},
 		{"POST", "/api/tickets/T-1/messages", "go:/public/api/tickets/T-1/messages"},
+		{"POST", "/api/tickets/T-1/resolution", "go:/public/api/tickets/T-1/resolution"},
+		{"POST", "/api/tickets/T-1/resolution/response", "go:/public/api/tickets/T-1/resolution/response"},
 		{"POST", "/api/tickets/expire", "go:/public/api/tickets/expire"},
 		{"POST", "/api/knowledge/ingest", "python:/api/knowledge/ingest"},
 		{"POST", "/api/login", "go:/public/api/login"},

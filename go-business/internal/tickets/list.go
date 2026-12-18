@@ -10,6 +10,7 @@ import (
 type ListFilter struct {
 	ConversationID                 string
 	UserID, Keyword, Direction     string
+	ResolutionState                string
 	Statuses                       []string
 	Page, Size                     int
 	IncludeHandoffs, AwaitingReply bool
@@ -44,13 +45,23 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 	}
 	defer tx.Rollback()
 
-	countQuery := "SELECT COUNT(*) FROM tickets" + where
-	listQuery := ticketSelect + where
-	if filter.AwaitingReply {
-		queue := r.waitingQueue(where)
-		countQuery = queue + " SELECT COUNT(*) FROM waiting"
-		listQuery = queue + " SELECT " + ticketColumns + ", waiting_since FROM waiting"
+	source, columns := "tickets", ticketColumns
+	var queues []string
+	if filter.ResolutionState == resolutionPending || filter.ResolutionState == "reopened" {
+		queues = append(queues, r.resolutionQueue(where, filter.ResolutionState))
+		source, where = "resolution_queue", " WHERE 1=1"
 	}
+	if filter.AwaitingReply {
+		queues = append(queues, r.waitingQueue(source, where))
+		source, where = "waiting", ""
+		columns += ", waiting_since"
+	}
+	prefix := ""
+	if len(queues) > 0 {
+		prefix = "WITH " + strings.Join(queues, ", ") + " "
+	}
+	countQuery := prefix + "SELECT COUNT(*) FROM " + source + where
+	listQuery := prefix + "SELECT " + columns + " FROM " + source + where
 	var total int
 	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -63,7 +74,16 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 		direction = "ASC"
 	}
 	order := "created_at " + direction + ", id ASC"
-	if filter.Direction == "customer_reply_desc" {
+	switch source {
+	case "waiting":
+		order = "waiting_since ASC, id ASC"
+	case "resolution_queue":
+		order = "resolution_activity_at DESC, id ASC"
+		if filter.ResolutionState == resolutionPending {
+			order = "resolution_activity_at ASC, id ASC"
+		}
+	}
+	if source == "tickets" && filter.Direction == "customer_reply_desc" {
 		latest := `SELECT MAX(CASE WHEN reply.type = 'object' THEN
 			CASE WHEN json_extract(reply.value, '$.source') = 'customer' THEN CAST(json_extract(reply.value, '$.at') AS REAL) END
 			END) FROM json_each(CASE WHEN json_valid(tickets.replies) THEN tickets.replies ELSE '[]' END) AS reply`
@@ -73,9 +93,6 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 				reply_at DOUBLE PATH '$.at' NULL ON EMPTY NULL ON ERROR)) AS replies_for_sort WHERE reply_source = 'customer'`
 		}
 		order = "COALESCE((" + latest + "), 0) DESC, " + order
-	}
-	if filter.AwaitingReply {
-		order = "waiting_since ASC, id ASC"
 	}
 	rows, err := tx.QueryContext(ctx, listQuery+" ORDER BY "+order+" LIMIT ? OFFSET ?",
 		append(args, filter.Size, (filter.Page-1)*filter.Size)...)
@@ -94,6 +111,9 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 			return nil, 0, err
 		}
 		item := ticket.payload()
+		if resolution := ticket.latestResolution(); resolution != nil {
+			item["resolution"] = resolution
+		}
 		if waitingSince.Valid {
 			item["waiting_since"] = waitingSince.Float64
 		}
@@ -113,7 +133,7 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 	return result, total, nil
 }
 
-func (r *Repository) waitingQueue(where string) string {
+func (r *Repository) waitingQueue(source, where string) string {
 	fields := `CAST(reply.key AS INTEGER) + 1 AS reply_position,
 		json_extract(value, '$.source') AS source,
 		COALESCE(json_extract(value, '$.replier'), json_extract(value, '$.author'), json_extract(value, '$.operator'),
@@ -133,7 +153,7 @@ func (r *Repository) waitingQueue(where string) string {
 			reply_time DOUBLE PATH '$.time' NULL ON ERROR, created DOUBLE PATH '$.created_at' NULL ON ERROR,
 			reply_timestamp DOUBLE PATH '$.timestamp' NULL ON ERROR)) reply ON TRUE`
 	}
-	return `WITH candidates AS (SELECT * FROM tickets` + where + ` AND status IN ('open','in_progress','transferred_human')),
+	return `candidates AS (SELECT * FROM ` + source + where + ` AND status IN ('open','in_progress','transferred_human')),
 		entries AS (SELECT candidates.id, ` + fields + ` FROM ` + from + `),
 		staff AS (SELECT id, MAX(reply_position) AS last_position FROM entries
 			WHERE source = 'human' OR (COALESCE(source, '') NOT IN ('human','customer','system')

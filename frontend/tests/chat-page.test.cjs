@@ -13,6 +13,7 @@ const json = (data, status=200) => ({ok:status>=200&&status<300,status,json:asyn
 class Element {
   constructor(tag='div') { this.tag=tag; this.children=[]; this.listeners={}; this.style={}; this.value=''; this.hidden=false; this.disabled=false; this.className=''; this.text=''; }
   appendChild(child) { this.children.push(child); return child; }
+  append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children=children; this.text=''; }
   set textContent(value) { this.text=value; this.children=[]; }
   get textContent() { return this.text+this.children.map(x=>x.textContent).join(''); }
@@ -94,7 +95,7 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
   });
   const scripts=[...html.matchAll(/<script(?: src="([^"]+)")?>([\s\S]*?)<\/script>/g)];
   assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),[
-    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js',
+    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js','/assets/ticket-resolution.js',
   ]);
   for (const [,src,inline] of scripts) {
     if (src === '/assets/chat-history-workspace.js') {
@@ -1451,6 +1452,40 @@ test('source reader finds literal excerpts without changing links or requesting 
   assert.equal(e.sourceQuery.value, '');
   assert.equal(e.sourceStatus.textContent, '');
   assert.equal(e.sourceContent.querySelectorAll('.source-match').length, 0);
+});
+
+
+test('structured resolutions keep the draft available and reopen through the matching proposal', async () => {
+  let ticket = {id:'T-82',status:'open',description:'导出失败',reply_timeline:{items:[]}};
+  const {elements:e,calls} = page((url, options) => {
+    if (url === '/api/tickets') return json({tickets:[ticket],total:1,page:1,pages:1});
+    if (url === '/api/tickets/T-82') return json({ticket});
+    if (url === '/api/tickets/T-82/resolution/response') {
+      const decision = JSON.parse(options.body);
+      ticket = {...ticket,status:'open',resolution:{...ticket.resolution,state:'reopened'}};
+      assert.equal(decision.resolution_id,'solution-1');
+      return json({ticket});
+    }
+  });
+  await settle();
+  await e.openMyTickets.emit('click');
+  await e.ticketList.children[0].children[1].emit('click');
+  e.ticketMessage.value = '切换后仍然报错';
+  await e.ticketMessage.emit('input');
+  ticket = {...ticket,status:'resolved',resolution:{
+    id:'solution-1',summary:'切换目录',verification:'检查导出日志',state:'awaiting_confirmation',
+  }};
+  await e.refreshTicketDetail.emit('click');
+  assert.equal(e.ticketCompose.hidden,true);
+  assert.match(e.ticketDetail.textContent,/检查导出日志/);
+  const card=e.ticketDetail.querySelector('.ticket-resolution');
+  await card.querySelectorAll('.ticket-control').find(button=>button.textContent==='问题仍在').emit('click');
+  assert.equal(card.querySelector('.ticket-resolution-note').value,'切换后仍然报错');
+  await card.querySelector('.ticket-resolution-form').emit('submit');
+  const posted = calls.find(call=>call.url.endsWith('/resolution/response'));
+  assert.equal(JSON.parse(posted.body).note,'切换后仍然报错');
+  assert.equal(e.ticketCompose.hidden,false);
+  assert.equal(e.ticketMessage.value,'');
 });
 
 test('customer can reopen a resolved ticket with a message even when the first response is lost', async () => {

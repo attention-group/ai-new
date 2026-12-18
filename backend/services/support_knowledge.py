@@ -48,6 +48,28 @@ def _handoff_edition(db, ticket: Ticket) -> str | None:
     )
 
 
+def _verified_resolution(ticket: Ticket) -> bool:
+    if ticket.status == "resolved":
+        return True
+    if ticket.status != "closed" or not isinstance(ticket.replies, list):
+        return False
+    proposal = None
+    confirmed = False
+    for reply in ticket.replies:
+        if not isinstance(reply, dict):
+            continue
+        if reply.get("kind") == "resolution_proposal" and reply.get("source") == "human":
+            proposal = reply.get("resolution_id")
+            confirmed = False
+        elif reply.get("source") == "customer" and reply.get("reopen") is True:
+            confirmed = False
+        elif (proposal and reply.get("kind") == "resolution_decision"
+              and reply.get("source") == "customer" and reply.get("decision") == "confirm"
+              and reply.get("resolution_id") == proposal):
+            confirmed = True
+    return confirmed
+
+
 def create_draft(ticket_id: str, operator: str) -> dict:
     with database.SessionLocal() as db:
         existing = _ticket_draft(db, ticket_id)
@@ -56,7 +78,7 @@ def create_draft(ticket_id: str, operator: str) -> dict:
         ticket = db.get(Ticket, ticket_id)
         if ticket is None:
             raise ReviewError(404, "工单不存在")
-        if ticket.status != "resolved":
+        if not _verified_resolution(ticket):
             raise ReviewError(409, "仅已解决的工单可以沉淀知识")
         edition = _handoff_edition(db, ticket)
         # 工单保留内部溯源。公共字段由管理员从通用解法中提炼，避免复制客户数据。

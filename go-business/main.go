@@ -105,6 +105,8 @@ func main() {
 	mux.HandleFunc("GET /public/api/order/admin/{order_id}", publicOrderAdminDetail(conn))
 	mux.HandleFunc("POST /public/api/tickets/reply", publicTicketReply(conn))
 	mux.HandleFunc("POST /public/api/tickets/{ticket_id}/messages", publicCustomerTicketMessage(conn))
+	mux.HandleFunc("POST /public/api/tickets/{ticket_id}/resolution", publicResolutionProposal(conn))
+	mux.HandleFunc("POST /public/api/tickets/{ticket_id}/resolution/response", publicResolutionResponse(conn))
 	mux.HandleFunc("GET /public/api/tickets", publicTicketList(conn))
 	mux.HandleFunc("GET /public/api/tickets/stats", publicTicketStats(conn))
 	mux.HandleFunc("GET /public/api/tickets/{ticket_id}", publicTicketDetail(conn))
