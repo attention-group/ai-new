@@ -16,7 +16,7 @@ from backend.models.user import RefreshToken, RevokedToken
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD_REVISION = "d1178ec7c657"
-HEAD_REVISION = "1c2f5a8b90de"
+HEAD_REVISION = "d63680ea814d"
 
 
 QUERY_INDEXES = {
@@ -317,10 +317,11 @@ def test_incompatible_schema_is_rejected_without_creating_business_tables(migrat
 def test_baseline_downgrade_is_refused_without_losing_data_or_version(migration_env):
     config, connection = migration_env
     _legacy_schema(connection)
-    command.upgrade(config, "head")
+    guarded_revision = "1c2f5a8b90de"
+    command.upgrade(config, guarded_revision)
     with pytest.raises(RuntimeError, match="不支持.*回退"):
         command.downgrade(config, "base")
-    assert _version(connection) == HEAD_REVISION
+    assert _version(connection) == guarded_revision
     assert connection.scalar(sa.text("SELECT COUNT(*) FROM tickets")) == 1
     assert sa.inspect(connection).has_table("chat_turn_requests")
 
