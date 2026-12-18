@@ -743,7 +743,7 @@
       const previous = (history || []).filter(item => item.id !== resolution.id);
       return `
         <section class="card resolution-card reply-area" id="latestResolution" aria-labelledby="latestResolutionTitle">
-          <h2 class="c-title" id="latestResolutionTitle">最近发送的处理结果
+          <h2 class="c-title" id="latestResolutionTitle" tabindex="-1">最近发送的处理结果
             ${resolutionBadge(resolution.state)}
           </h2>
           ${renderResolutionContent(resolution)}
@@ -849,7 +849,13 @@
     async function sendResolution(previous, draft, controls) {
       const id = previous.id;
       const path = '/api/tickets/' + encodeURIComponent(id) + '/resolution';
-      const active = () => currentId === id && view === 'tickets';
+      const active = () => authorized && currentId === id && view === 'tickets';
+      const restoreFocus = document.getElementById('resolutionForm')?.contains?.(document.activeElement);
+      const focusResult = (...ids) => {
+        if (!restoreFocus || !active() || document.activeElement !== document.body) return;
+        const control = ids.map(key => document.getElementById(key)).find(node => node && !node.hidden && !node.disabled);
+        control?.focus();
+      };
       const otherButtons = ['sendReplyBtn', 'startTicketBtn'].map(key => document.getElementById(key)).filter(Boolean);
       pendingTicketUpdates.add(id);
       otherButtons.forEach(button => { button.disabled = true; });
@@ -885,11 +891,9 @@
         }
         if (authorized && (conflict || renderedTicket?.ticket.id !== id)) {
           await selectTicket(id, true);
-          if (active()) {
-            const button = document.getElementById('resolutionReviewed');
-            if (button && !button.hidden) button.focus();
-          }
         }
+        if (ticket) focusResult('latestResolutionTitle');
+        else focusResult('resolutionReviewed', 'resolutionSubmit', 'resolutionReload', 'resolutionSummary');
       }
       if (ticket && view === 'tickets') {
         try {
