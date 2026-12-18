@@ -72,6 +72,12 @@ func main() {
 	mux.HandleFunc("POST /public/api/conversations", chat.handleConversationCollection)
 	mux.HandleFunc("GET /public/api/conversation/fork", chat.handleChatFork)
 	mux.HandleFunc("POST /public/api/conversation/fork", chat.handleChatFork)
+	mux.HandleFunc("POST /public/api/conversation/search", chat.handleHistorySearch)
+	mux.HandleFunc("GET /public/api/conversation/context", chat.handleHistoryContext)
+	mux.HandleFunc("GET /public/api/conversation/saved", chat.handleSavedHistoryCollection)
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		mux.HandleFunc(method+" /public/api/conversation/saved/{message_id}", chat.handleSavedHistoryItem)
+	}
 	mux.HandleFunc("POST /public/api/chat/feedback", chat.handleFeedback)
 	mux.HandleFunc("POST /public/api/chat/handoff", chat.handleHandoff)
 	mux.HandleFunc("POST /public/api/chat", func(w http.ResponseWriter, r *http.Request) {

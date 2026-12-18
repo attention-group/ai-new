@@ -7,7 +7,7 @@ from backend.database import DB_TIMESTAMP
 
 
 revision = "7e64c8a92d1b"
-down_revision = "1c2f5a8b90de"
+down_revision = "d63680ea814d"
 branch_labels = None
 depends_on = None
 
