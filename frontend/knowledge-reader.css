@@ -67,3 +67,11 @@ dialog.knowledge-reader::backdrop { background: rgb(18 35 30 / 48%); }
     overflow-y: auto;
   }
 }
+
+.source-citation-mark {
+  background: #cdeee0;
+  color: inherit;
+  border-radius: 2px;
+  box-decoration-break: clone;
+}
+#sourceLocateCitation[hidden], #sourceReload[hidden] { display: none; }

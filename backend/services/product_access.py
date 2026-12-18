@@ -7,6 +7,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import accumulate
 
 from sqlalchemy import select
 from sqlalchemy.orm import aliased
@@ -182,6 +183,9 @@ _STEP_LINE = re.compile(
 )
 _CHINESE_STEPS = dict(zip("一二三四五六七八九十两", (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2)))
 _EXCERPT_LENGTH = 500
+_PASSAGE_MAX_BYTES = 4096
+_PASSAGE_PROBE_BYTES = 24
+_PASSAGE_CONTEXT_BYTES = 128
 _ERROR_IDENTIFIER = r"[a-z]*[0-9][a-z0-9]*(?:[._-][a-z0-9]+)*"
 _STANDALONE_IDENTIFIER = rf"(?:(?=[a-z]){_ERROR_IDENTIFIER}|[0-9]{{3,}})"
 _CURRENT_MENTION = r"(?:现在|目前|当前|这次|而是|\bnow\b)"
@@ -457,6 +461,49 @@ def _passage_terms(text: str) -> set[str]:
     return terms
 
 
+@dataclass(frozen=True)
+class _Section:
+    text: str
+    start: int = 0
+
+    def slice(self, start: int, end: int) -> "_Section":
+        return _Section(self.text[start:end], self.start + start)
+
+    def strip(self) -> "_Section":
+        trimmed = self.text.lstrip()
+        return _Section(trimmed.rstrip(), self.start + len(self.text) - len(trimmed))
+
+
+@dataclass(frozen=True)
+class _Excerpt:
+    section: _Section
+    text: str
+    anchor: _Section
+
+
+def _passage_metadata(content: str, anchor: _Section) -> dict | None:
+    excerpt = anchor.text.encode()
+    if not excerpt or len(excerpt) > _PASSAGE_MAX_BYTES:
+        return None
+    document = content.encode()
+    start = len(content[:anchor.start].encode())
+    end = start + len(excerpt)
+    probe = 0
+    for byte in excerpt[:_PASSAGE_PROBE_BYTES]:
+        probe = (257 * probe + byte + 1) % (1 << 64)
+    metadata = {
+        "start": start, "end": end, "digest": sha256(excerpt).hexdigest(),
+        "document_digest": sha256(document).hexdigest(), "prefix_probe": f"{probe:016x}",
+    }
+    before = document[max(0, start - _PASSAGE_CONTEXT_BYTES):start]
+    after = document[end:end + _PASSAGE_CONTEXT_BYTES]
+    for side, neighboring in (("before", before), ("after", after)):
+        if neighboring:
+            metadata[f"{side}_bytes"] = len(neighboring)
+            metadata[f"{side}_digest"] = sha256(neighboring).hexdigest()
+    return metadata
+
+
 def _section_headings(content: str) -> list[re.Match[str]]:
     return [
         heading for heading in _MARKDOWN_HEADING.finditer(content)
@@ -464,7 +511,7 @@ def _section_headings(content: str) -> list[re.Match[str]]:
     ]
 
 
-def _error_sections(content: str, code: re.Pattern[str]) -> list[str]:
+def _error_sections(content: str, code: re.Pattern[str]) -> list[tuple[int, int]]:
     headings = _section_headings(content)
     spans = []
     for index in reversed(range(len(headings))):
@@ -479,25 +526,25 @@ def _error_sections(content: str, code: re.Pattern[str]) -> list[str]:
         # A more specific matching heading already covers this branch of the manual.
         if not spans or spans[-1][0] >= end:
             spans.append((heading.start(), end))
-    return [content[start:end] for start, end in reversed(spans)]
+    return list(reversed(spans))
 
 
-def _manual_sections(content: str) -> list[str]:
+def _manual_sections(content: str) -> list[tuple[int, int]]:
     headings = _section_headings(content)
     if not headings:
-        return [content]
+        return [(0, len(content))]
     levels = sorted(len(heading[1]) for heading in headings)
     depth = levels[0]
     if len(levels) > 1 and levels[1] > depth and len(headings[0][1]) == depth:
         # Keep the document title separate while retaining subheadings under each section.
         depth = levels[1]
     boundaries = [0, *(heading.start() for heading in headings if heading.start() and len(heading[1]) <= depth), len(content)]
-    return [content[start:end] for start, end in zip(boundaries, boundaries[1:])]
+    return list(zip(boundaries, boundaries[1:]))
 
 
-def _procedure_sections(section: str) -> list[str]:
+def _procedure_sections(section: _Section) -> list[_Section]:
     """Keep consecutive steps together without entering a new numbered procedure."""
-    lines = section.splitlines(keepends=True)
+    lines = section.text.splitlines(keepends=True)
     steps = _primary_steps(lines)
     if not steps:
         return [section]
@@ -525,16 +572,18 @@ def _procedure_sections(section: str) -> list[str]:
                 procedure_depth = current_depth
             previous, next_heading, next_sibling = ordinal, None, None
     boundaries.append(len(lines))
-    return ["".join(lines[start:end]) for start, end in zip(boundaries, boundaries[1:])]
+    offsets = [0, *accumulate(map(len, lines))]
+    return [section.slice(offsets[start], offsets[end]) for start, end in zip(boundaries, boundaries[1:])]
 
 
-def _passage_sections(content: str, code: re.Pattern[str] | None) -> tuple[list[str], bool]:
-    exact = _error_sections(content, code) if code else []
+def _passage_sections(content: str, code: re.Pattern[str] | None) -> tuple[list[_Section], bool]:
+    document = _Section(content).strip()
+    exact = _error_sections(document.text, code) if code else []
     sections = [
-        procedure for section in exact or _manual_sections(content)
-        for procedure in _procedure_sections(section)
+        procedure for start, end in exact or _manual_sections(document.text)
+        for procedure in _procedure_sections(document.slice(start, end))
     ]
-    with_body = [section for section in sections if not _MARKDOWN_HEADING.fullmatch(section.strip())]
+    with_body = [section for section in sections if not _MARKDOWN_HEADING.fullmatch(section.text.strip())]
     return with_body or sections, bool(exact)
 
 
@@ -542,22 +591,21 @@ def _procedure_id(section: str) -> str:
     return sha256(section.strip().encode()).hexdigest()
 
 
-def _relevant_passage(content: str, terms: set[str], code: re.Pattern[str] | None) -> tuple[str, str]:
-    content = content.strip()
+def _relevant_passage(content: str, terms: set[str], code: re.Pattern[str] | None) -> _Excerpt:
     sections, named_sections = _passage_sections(content, code)
     passages = [
-        (section, chunk)
+        (section, section.slice(start, end))
         for section in sections
-        for chunk in ingest.split_into_chunks(section, size=_EXCERPT_LENGTH)
+        for start, end in ingest.chunk_spans(section.text, size=_EXCERPT_LENGTH)
     ]
     if code and not named_sections:
-        exact_passages = [item for item in passages if _contains_code(item[1], code)]
+        exact_passages = [item for item in passages if _contains_code(item[1].text, code)]
         passages = exact_passages or passages
 
     informative_terms = terms - {"报错", "错误", "误码", "error", "code"}
 
-    def rank(item: tuple[str, str]) -> tuple[int, bool]:
-        chunk = item[1]
+    def rank(item: tuple[_Section, _Section]) -> tuple[int, bool]:
+        chunk = item[1].text
         if code and named_sections:
             heading = _MARKDOWN_HEADING.match(chunk)
             if heading and _contains_code(heading[2], code):
@@ -568,13 +616,12 @@ def _relevant_passage(content: str, terms: set[str], code: re.Pattern[str] | Non
             return len(informative_terms & _passage_terms(text)), has_steps
         return len(terms & _passage_terms(chunk)), False
 
-    section, chunk = max(passages, key=rank, default=("", ""))
+    empty = _Section("")
+    section, chunk = max(passages, key=rank, default=(empty, empty))
     score, _ = rank((section, chunk))
-    if not chunk:
-        return "", ""
-    if not (score or code) and section.strip() == content:
-        return section, _excerpt(content)
-    return section, chunk
+    if chunk.text and not (score or code) and (trimmed := section.strip()).text == content.strip():
+        return _Excerpt(section, _excerpt(trimmed.text), trimmed.slice(0, _EXCERPT_LENGTH))
+    return _Excerpt(section, chunk.text, chunk)
 
 
 _ERROR_TOPIC_NOISE = re.compile(
@@ -598,22 +645,22 @@ def _procedure_actions(text: str) -> set[str]:
 
 def _unseen_error_procedure(
     corpus: list[dict], context: FollowUpContext, code: re.Pattern[str],
-) -> tuple[dict, str, str] | None:
+) -> tuple[dict, _Excerpt] | None:
     question_terms = _error_topic_terms(context.question, code)
     for doc in corpus:
         visited = context.seen_procedures.get(doc["id"])
         if not visited or "" in visited:
             continue
-        sections, exact = _passage_sections(doc["content"].strip(), code)
+        sections, exact = _passage_sections(doc["content"], code)
         if not exact:
             continue
         shown_actions = set()
         shared_topics = None
         unseen = []
         for section in sections:
-            heading = section.splitlines()[0]
-            if _procedure_id(section) in visited:
-                shown_actions.update(_procedure_actions(section))
+            heading = section.text.splitlines()[0]
+            if _procedure_id(section.text) in visited:
+                shown_actions.update(_procedure_actions(section.text))
                 topics = _error_topic_terms(heading, code)
                 shared_topics = topics if shared_topics is None else shared_topics & topics
             else:
@@ -624,39 +671,57 @@ def _unseen_error_procedure(
             topics = _error_topic_terms(heading, code)
             if not (_contains_code(heading, code) and shared_topics & topics and question_terms <= topics):
                 continue
-            if len(_section_headings(section)) != 1:
+            if len(_section_headings(section.text)) != 1:
                 continue
             # Keep the heading and any conditions before the first complete instruction.
-            text = section.strip()
-            clipped = len(text) > _EXCERPT_LENGTH
-            excerpt = text[:_EXCERPT_LENGTH].rpartition("\n")[0] if clipped else text
+            trimmed = section.strip()
+            clipped = len(trimmed.text) > _EXCERPT_LENGTH
+            excerpt = trimmed.text[:_EXCERPT_LENGTH].rpartition("\n")[0] if clipped else trimmed.text
             if _procedure_actions(excerpt) - shown_actions:
-                return doc, section, excerpt + ("…" if clipped else "")
+                return doc, _Excerpt(section, excerpt + ("…" if clipped else ""), trimmed.slice(0, len(excerpt)))
     return None
 
 
-def _cited_procedure(content: str, context: FollowUpContext, code: re.Pattern[str] | None) -> str:
+def _cited_procedure(content: str, context: FollowUpContext, code: re.Pattern[str] | None) -> _Section:
     if not context.procedure_id:
-        return _relevant_passage(content, _passage_terms(context.question), code)[0]
-    sections, _ = _passage_sections(content.strip(), code)
-    return next((section for section in sections if _procedure_id(section) == context.procedure_id), "")
+        return _relevant_passage(content, _passage_terms(context.question), code).section
+    sections, _ = _passage_sections(content, code)
+    return next((section for section in sections if _procedure_id(section.text) == context.procedure_id), _Section(""))
 
 
-def _numbered_step(content: str, ordinal: int) -> str:
-    lines = content.splitlines()
+def _numbered_step(section: _Section, ordinal: int) -> _Excerpt | None:
+    lines = section.text.splitlines(keepends=True)
     steps = _primary_steps(lines)
     for position, number in steps.items():
         if number != ordinal:
             continue
-        section = [lines[position].strip()]
+        offsets = [0, *accumulate(map(len, lines))]
+        first = section.slice(offsets[position], offsets[position + 1]).strip()
+        parts = [first.text]
         for index in range(position + 1, min(position + 13, len(lines))):
             continuation = lines[index]
             candidate = unicodedata.normalize("NFKC", continuation)
             if index in steps or candidate.lstrip().startswith("#"):
                 break
-            section.append(continuation.rstrip())
-        return _excerpt("\n".join(section).strip())
-    return ""
+            parts.append(continuation.rstrip())
+        text = "\n".join(parts).strip()
+        shown = text[:_EXCERPT_LENGTH]
+        start = first.start - section.start
+        if section.text.startswith(shown, start):
+            anchor = section.slice(start, start + len(shown))
+        else:
+            # Line endings or trailing whitespace changed in the reply. Keep a verbatim line from this step.
+            anchor = first.slice(0, len(shown))
+            remaining = len(shown) - len(first.text) - 1
+            for index, part in enumerate(parts[1:], position + 1):
+                if remaining <= 0:
+                    break
+                line = section.slice(offsets[index], offsets[index] + min(remaining, len(part))).strip()
+                if len(line.text) > len(anchor.text):
+                    anchor = line
+                remaining -= len(part) + 1
+        return _Excerpt(section, _excerpt(text), anchor)
+    return None
 
 
 def answer(user_id: str, question: str, edition_id: str, conversation_id: str = "") -> ProductReply:
@@ -716,9 +781,8 @@ def _answer(
     code = reported_code or (context.code if context else None)
     steps = {}
     if requested_step and context:
-        steps = {doc["id"]: (section, step) for doc in corpus if doc["id"] == context.primary_source
-                 and (section := _cited_procedure(doc["content"], context, code))
-                 and (step := _numbered_step(section, requested_step))}
+        steps = {doc["id"]: step for doc in corpus if doc["id"] == context.primary_source
+                 and (step := _numbered_step(_cited_procedure(doc["content"], context, code), requested_step))}
         corpus = [doc for doc in corpus if doc["id"] in steps]
     candidates = [doc for doc in corpus if doc["id"] not in context.seen] if retry and context else corpus
     query = f"{context.question}\n{question}" if context else question
@@ -728,8 +792,7 @@ def _answer(
     if not hits and retry and context and code:
         next_procedure = _unseen_error_procedure(corpus, context, code)
         if next_procedure:
-            doc, section, excerpt = next_procedure
-            alternative = section, excerpt
+            doc, alternative = next_procedure
             hits, mode = [doc], "keyword"
     if not hits:
         if requested_step:
@@ -745,19 +808,24 @@ def _answer(
         return stop("no_evidence", "当前版本的资料里没有找到可引用的解法。您可以补充具体报错，或提交人工工单。", True,
                     authorized_edition=authorized_edition)
     registry = citations.SourceRegistry()
-    source_sections = {}
+    source_metadata = {}
 
-    def register(hit, section, excerpt):
-        source_sections[hit["id"]] = _procedure_id(section)
-        return citations.build_prompt_items([{**hit, "content": excerpt}], registry)[0]
+    def register(hit, excerpt):
+        metadata = {"procedure_id": _procedure_id(excerpt.section.text)}
+        if requested_step:
+            metadata["step_number"] = requested_step
+        if not preview and (passage := _passage_metadata(hit["content"], excerpt.anchor)):
+            metadata["passage"] = passage
+        source_metadata[hit["id"]] = metadata
+        return citations.build_prompt_items([{**hit, "content": excerpt.text}], registry)[0]
 
     evidence = []
     for hit in hits:
         if requested_step:
-            section, excerpt = steps[hit["id"]]
+            excerpt = steps[hit["id"]]
         else:
-            section, excerpt = alternative or _relevant_passage(hit["content"], terms, code)
-        evidence.append(register(hit, section, excerpt))
+            excerpt = alternative or _relevant_passage(hit["content"], terms, code)
+        evidence.append(register(hit, excerpt))
     blocks = [f"《{item['title']}》\n{item['content']}" for item in evidence]
     if requested_step:
         intro = f"以下是 {selected['product']} · {selected['name']} 排查资料中的第{requested_step}步："
@@ -768,10 +836,7 @@ def _answer(
     stage = "contextual_scoped_retrieval" if context else "scoped_retrieval"
 
     def sources():
-        items = [{**source, "procedure_id": source_sections[source["id"]]} for source in citations.public_sources(registry)]
-        if requested_step:
-            return [{**source, "step_number": requested_step} for source in items]
-        return items
+        return [{**source, **source_metadata[source["id"]]} for source in citations.public_sources(registry)]
 
     reply = ProductReply(
         intro + "\n\n" + "\n\n".join(blocks), sources(), False,
@@ -786,8 +851,8 @@ def _answer(
         extra, _ = _search_evidence(keywords, candidates, code)
         more_terms = _passage_terms(keywords)
         return [
-            register(doc, *_relevant_passage(doc["content"], more_terms, code))
-            for doc in extra if doc["id"] not in source_sections
+            register(doc, _relevant_passage(doc["content"], more_terms, code))
+            for doc in extra if doc["id"] not in source_metadata
         ]
 
     instruction = "给出简短、可验证的排查建议。"

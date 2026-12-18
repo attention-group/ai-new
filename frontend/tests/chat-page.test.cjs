@@ -70,7 +70,7 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
     addEventListener(){}, createElement:tag=>new Element(tag), createTextNode:text=>Object.assign(new Element('#text'), {textContent:text}),
     querySelector:selector=>selector==='.chat-scroll'?chatScroll:new Element(), querySelectorAll:()=>[]};
   elements.sourceContent.ownerDocument=document;
-  const context=vm.createContext({console, navigator, AbortController, TextDecoder, URL, clearTimeout(){}, window:browser, document,
+  const context=vm.createContext({console, navigator, AbortController, TextDecoder, URL, URLSearchParams, clearTimeout(){}, window:browser, document,
     localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     AbortSignal:{timeout:budget=>{
       const signal={budget,throwIfAborted(){}};
@@ -94,16 +94,23 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
   });
   const scripts=[...html.matchAll(/<script(?: src="([^"]+)")?>([\s\S]*?)<\/script>/g)];
   assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),[
-    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js',
+    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/answer-evidence.js','/assets/chat-history-workspace.js',
   ]);
+  const evidenceOpens = [];
   for (const [,src,inline] of scripts) {
-    if (src === '/assets/chat-history-workspace.js') {
+    if (src === '/assets/answer-evidence.js') {
+      context.createAnswerEvidence = () => ({
+        open(opener, context) { evidenceOpens.push({opener, ...context}); },
+        close() {},
+      });
+    } else if (src === '/assets/chat-history-workspace.js') {
       context.createChatHistoryWorkspace = () => ({open(){},openAt(_,anchor){historyOpens.push(anchor);},close(){}});
     } else {
       vm.runInContext(src?fs.readFileSync(path.join(root,src.replace('/assets/','')),'utf8'):inline,context,{filename:src||'index-inline.js'});
     }
   }
-  return {elements,calls,browser,navigator,timers,timeouts,storage,chatScroll,historyOpens,fillAndSend:context.fillAndSend,openHistoryMessage:context.openHistoryMessage,get reloads(){return reloads;},
+  return {elements,calls,browser,navigator,timers,timeouts,storage,chatScroll,evidenceOpens,historyOpens,
+    showSource:context.showSource,fillAndSend:context.fillAndSend,openHistoryMessage:context.openHistoryMessage,get reloads(){return reloads;},
     async retry(){assert.ok(timers.length);timers.shift()();await settle();}};
 }
 const reads = calls => calls.filter(x=>x.url.startsWith('/api/conversation?'));
@@ -1451,6 +1458,152 @@ test('source reader finds literal excerpts without changing links or requesting 
   assert.equal(e.sourceQuery.value, '');
   assert.equal(e.sourceStatus.textContent, '');
   assert.equal(e.sourceContent.querySelectorAll('.source-match').length, 0);
+});
+
+
+test('a source with a recorded passage opens the saved answer evidence for that source', async () => {
+  const source = {id:'manual-1', title:'报错手册', kind:'manual', passage:{start:10,end:20}};
+  const {elements:e, calls, evidenceOpens} = page(() => null, [
+    {id:'answer-1', role:'assistant', content:'排查步骤', edition_id:'pro', sources:[source]},
+  ]);
+  await settle();
+  const chip = e.chatLog.querySelector('.src-chip');
+  await chip.emit('click');
+  assert.deepEqual(evidenceOpens.map(({messageID,selectedSourceID})=>({messageID,selectedSourceID})), [
+    {messageID:'answer-1',selectedSourceID:'manual-1'},
+  ]);
+  assert.equal(calls.some(call=>call.url.startsWith('/api/sources/')), false);
+});
+
+test('the cited full source is read within the answer scope and highlights exactly the returned passage', async () => {
+  const original = '🔎重复 重复\nhttps://redis.io/docs/manual\n收尾';
+  const excerpt = '重复\nhttps://redis.io/docs/manual';
+  const {elements:e, calls, showSource} = page(url => {
+    if (url === '/api/conversation/evidence?message_id=answer-1&source_id=manual-1') {
+      return json({title:'原手册', content:original, line:1, column:5, excerpt});
+    }
+  });
+  await settle();
+  const opener = new Element('button');
+  await showSource({id:'manual-1',title:'旧标题',status:'matched'}, opener, 'answer-1');
+  assert.equal(calls.find(call=>call.url.includes('source_id=')).headers.Authorization, 'Bearer test-token');
+  assert.equal(e.sourceContent.textContent, original);
+  assert.equal(e.sourceContent.querySelectorAll('.source-citation-mark').map(node=>node.textContent).join(''), excerpt);
+  assert.equal(e.sourceContent.children.find(node=>node.tag==='a').href, 'https://redis.io/docs/manual');
+  e.sourceQuery.value = '收尾';
+  await e.sourceSearch.emit('submit');
+  assert.equal(e.sourceContent.querySelector('.source-match').textContent, '收尾');
+  await e.sourceLocateCitation.emit('click');
+  assert.equal(e.sourceContent.querySelectorAll('.source-citation-mark').map(node=>node.textContent).join(''), excerpt);
+  await e.closeSource.emit('click');
+  assert.equal(e.sourceContent.textContent, '');
+  assert.ok(opener.focused);
+});
+
+test('the cited reader retries the same authorized scope and does not highlight a mismatched location', async () => {
+  let attempts = 0;
+  const {elements:e, showSource} = page(url => {
+    if (url === '/api/conversation/evidence?message_id=answer-1&source_id=manual-1') {
+      if (++attempts === 1) return json({detail:'服务超时'}, 503);
+      return json({title:'更新版', content:'相同 相同\n另一个段落', line:1, excerpt:'相同'});
+    }
+  });
+  await settle();
+  await showSource({id:'manual-1',title:'旧标题',status:'matched'}, new Element('button'), 'answer-1');
+  assert.equal(e.sourceReload.hidden, false);
+  await e.sourceReload.emit('click');
+  assert.equal(attempts, 2);
+  assert.equal(e.sourceReload.hidden, true);
+  assert.equal(e.sourceContent.querySelectorAll('.source-citation-mark').length, 0);
+  assert.match(e.sourceStatus.textContent,/无法定位/);
+});
+
+
+test('asking support from a citation preserves the original question and submits only an opted-in source', async () => {
+  const payloads = [];
+  const messages = [
+    {id:'q1',role:'user',content:'共享目录怎么导出'},
+    {id:'a1',role:'assistant',content:'参见手册',question_message_id:'q1',sources:[
+      {id:'k1',title:'导出手册',kind:'manual',passage:{start:10,end:20}},
+    ]},
+  ];
+  const {elements:e,evidenceOpens} = page((url, options) => {
+    if (url === '/api/conversations') return json({conversations:[{id:'c1',title:'导出问题'}]});
+    if (url.startsWith('/api/conversation?')) return json({conversation_id:'c1',messages,total:messages.length});
+    if (url === '/api/chat/handoff') {
+      payloads.push(JSON.parse(options.body));
+      return json({ticket:{id:'T-81',status:'resolved'},created:false,source_attached:false});
+    }
+    if (url === '/api/tickets/T-81') return json({ticket:{id:'T-81',status:'resolved',description:'共享目录怎么导出'}});
+  });
+  await settle();
+  const opener = e.chatLog.querySelector('.src-chip');
+  await opener.emit('click');
+  const source = {id:'k1',title:'导出手册'};
+  let dismissed = 0;
+  assert.equal(evidenceOpens[0].askSupport(source, opener, () => dismissed++), true);
+  assert.equal(dismissed, 1);
+  assert.equal(e.handoffDescription.value, '共享目录怎么导出');
+  assert.equal(e.handoffIncludeCitation.checked, true);
+  assert.match(e.handoffCitationText.textContent, /导出手册/);
+  assert.equal(evidenceOpens[0].askSupport(source, opener, () => dismissed++), false);
+  await e.confirmHandoff.emit('click');
+  assert.equal(payloads[0].source_id, 'k1');
+  assert.equal(payloads[0].message_id, 'a1');
+  assert.match(e.handoffStatus.textContent, /引用未附上/);
+  assert.equal(e.handoffExistingTicket.hidden, false);
+  assert.equal(e.chatLog.querySelector('.ticket-card'), null, 'unconfirmed attachment must not replace an answer link');
+  await e.handoffExistingTicket.emit('click');
+  assert.equal(e.ticketDrawer.open, true);
+});
+
+test('omitting the selected citation still hands off the original answer', async () => {
+  let sent;
+  const messages = [
+    {id:'q1',role:'user',content:'仍然报错'},
+    {id:'a1',role:'assistant',content:'参见手册',question_message_id:'q1',sources:[
+      {id:'k1',title:'导出手册',kind:'manual',passage:{start:10,end:20}},
+    ]},
+  ];
+  const {elements:e,evidenceOpens} = page((url, options) => {
+    if (url === '/api/conversations') return json({conversations:[{id:'c1',title:'导出问题'}]});
+    if (url.startsWith('/api/conversation?')) return json({conversation_id:'c1',messages,total:messages.length});
+    if (url === '/api/chat/handoff') {
+      sent = JSON.parse(options.body);
+      return json({ticket:{id:'T-82',status:'open'},created:true});
+    }
+    if (url === '/api/tickets/T-82') return json({ticket:{id:'T-82',status:'open',description:'仍然报错'}});
+  });
+  await settle();
+  const opener = e.chatLog.querySelector('.src-chip');
+  await opener.emit('click');
+  evidenceOpens[0].askSupport({id:'k1',title:'导出手册'}, opener, () => {});
+  e.handoffIncludeCitation.checked = false;
+  await e.confirmHandoff.emit('click');
+  assert.equal(sent.message_id, 'a1');
+  assert.equal(Object.hasOwn(sent, 'source_id'), false);
+  assert.equal(e.ticketDrawer.open, true);
+});
+
+test('an account change clears a pending citation handoff and blocks its submission', async () => {
+  const rows = [{id:'a1', role:'assistant', content:'排查答案', sources:[
+    {id:'k1',title:'导出手册',kind:'manual',passage:{start:10,end:20}},
+  ]}];
+  const {elements:e,evidenceOpens,browser,storage,calls} = page(url => {
+    if (url === '/api/conversations') return json({conversations:[{id:'c1',title:'排查'}]});
+    if (url.startsWith('/api/conversation?')) return json({conversation_id:'c1',messages:rows,total:rows.length});
+  });
+  await settle();
+  const opener = e.chatLog.querySelector('.src-chip');
+  await opener.emit('click');
+  evidenceOpens[0].askSupport({id:'k1',title:'导出手册'}, opener, () => {});
+  e.handoffDescription.value = '账户一的未提交内容';
+  storage.set('token','other-account');
+  await e.confirmHandoff.emit('click');
+  assert.equal(calls.some(call=>call.url==='/api/chat/handoff'), false);
+  await browser.emit('storage',{key:'token'});
+  assert.equal(e.handoffPanel.hidden, true);
+  assert.equal(e.handoffDescription.value, '');
 });
 
 test('customer can reopen a resolved ticket with a message even when the first response is lost', async () => {

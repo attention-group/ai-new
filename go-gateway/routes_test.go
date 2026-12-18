@@ -63,6 +63,7 @@ func TestGoMigrationRoutes(t *testing.T) {
 		{"POST", "/api/sessions/cleanup", "go:/public/api/sessions/cleanup"},
 		{"POST", "/api/register", "go:/public/api/register"},
 		{"GET", "/api/sources/ref-1", "go:/public/api/sources/ref-1"},
+		{"GET", "/api/conversation/evidence?message_id=answer-1&source_id=ref-1", "go:/public/api/conversation/evidence"},
 		{"GET", "/api/knowledge/settings", "go:/public/api/knowledge/settings"},
 		{"PUT", "/api/knowledge/settings", "go:/public/api/knowledge/settings"},
 		{"GET", "/api/knowledge/items", "go:/public/api/knowledge/items"},

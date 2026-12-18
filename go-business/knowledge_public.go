@@ -17,6 +17,24 @@ const visibleKnowledge = `(knowledge_docs.id NOT LIKE 'support-faq-%' OR EXISTS 
 		WHERE draft.published_knowledge_id = knowledge_docs.id AND draft.status <> 'withdrawn'
 	))`
 
+func knowledgeSourceVisibility(user ticketUser, editionID string) (string, []any) {
+	if user.IsAdmin && editionID == "" {
+		return visibleKnowledge, nil
+	}
+	now := chatNow()
+	filter := visibleKnowledge + ` AND EXISTS (
+		SELECT 1 FROM knowledge_editions k JOIN order_editions oe ON oe.edition_id = k.edition_id
+		JOIN orders o ON o.id = oe.order_id
+		WHERE k.knowledge_id = knowledge_docs.id AND o.user_id = ?
+		  AND o.status = 'active' AND o.started_at <= ? AND o.expires_at > ?`
+	args := []any{user.ID, now, now}
+	if editionID != "" {
+		filter += " AND k.edition_id = ?"
+		args = append(args, editionID)
+	}
+	return filter + ")", args
+}
+
 func publicSource(conn *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -29,20 +47,11 @@ func publicSource(conn *sql.DB) http.HandlerFunc {
 			knowledgeFailure(w, err)
 			return
 		}
-		filter := "SELECT id, title, kind, content, keywords FROM knowledge_docs WHERE id = ? AND " + visibleKnowledge
-		args := []any{r.PathValue("source_id")}
-		if !user.IsAdmin {
-			now := chatNow()
-			filter += ` AND EXISTS (
-                SELECT 1 FROM knowledge_editions k JOIN order_editions oe ON oe.edition_id=k.edition_id
-                JOIN orders o ON o.id=oe.order_id
-                WHERE k.knowledge_id=knowledge_docs.id AND o.user_id=?
-                  AND o.status='active' AND o.started_at<=? AND o.expires_at>?
-            )`
-			args = append(args, user.ID, now, now)
-		}
+		visibility, args := knowledgeSourceVisibility(user, "")
 		var id, title, kind, content, rawKeywords string
-		err = conn.QueryRowContext(r.Context(), filter, args...).Scan(&id, &title, &kind, &content, &rawKeywords)
+		err = conn.QueryRowContext(r.Context(),
+			"SELECT id, title, kind, content, keywords FROM knowledge_docs WHERE id = ? AND "+visibility,
+			append([]any{r.PathValue("source_id")}, args...)...).Scan(&id, &title, &kind, &content, &rawKeywords)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"detail": "来源不存在"})
 			return
