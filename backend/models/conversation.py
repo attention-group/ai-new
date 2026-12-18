@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, ForeignKey, Index, String, Text
+from sqlalchemy import JSON, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.database import Base, DB_TIMESTAMP
@@ -34,6 +34,27 @@ class ChatTurnRequest(Base):
     owner: Mapped[str] = mapped_column(String(32), nullable=False)
     lease_until: Mapped[float] = mapped_column(DB_TIMESTAMP, nullable=False)
     response: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+
+
+class ConversationFork(Base):
+    __tablename__ = "conversation_forks"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", name="uq_conversation_forks_conversation_id"),
+        Index(
+            "ix_conversation_forks_origin", "user_id", "origin_conversation_id",
+            "origin_message_id", "created_at", "conversation_id",
+        ),
+    )
+
+    user_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
+    origin_conversation_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    origin_message_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    edition_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    copied_turns: Mapped[int] = mapped_column(nullable=False)
+    context_truncated: Mapped[bool] = mapped_column(nullable=False)
+    created_at: Mapped[float] = mapped_column(DB_TIMESTAMP, nullable=False)
 
 
 class ConversationCreationLock(Base):

@@ -16,7 +16,8 @@ from backend.models.user import RefreshToken, RevokedToken
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD_REVISION = "d1178ec7c657"
-HEAD_REVISION = "1c2f5a8b90de"
+FORK_PARENT_REVISION = "d63680ea814d"
+HEAD_REVISION = "7e64c8a92d1b"
 
 
 QUERY_INDEXES = {
@@ -184,7 +185,7 @@ def _version(connection):
 def _legacy_schema(connection, *, fingerprint=True, check=False):
     metadata = sa.MetaData()
     for table in database.Base.metadata.sorted_tables:
-        if table.name in ("knowledge_ingest_leases", "knowledge_ingest_journal", "refresh_tokens", "revoked_tokens"):
+        if table.name in ("knowledge_ingest_leases", "knowledge_ingest_journal", "refresh_tokens", "revoked_tokens", "conversation_forks"):
             continue
         if table.name == "knowledge_docs" and not fingerprint:
             sa.Table(
@@ -222,6 +223,68 @@ def test_empty_database_upgrade_matches_application_schema(migration_env):
         *database.Base.metadata.tables, "alembic_version",
     }
     assert compare_metadata(MigrationContext.configure(connection), database.Base.metadata) == []
+
+
+def test_fork_upgrade_preserves_history_and_cascades_only_from_destination(migration_env):
+    config, connection = migration_env
+    command.upgrade(config, FORK_PARENT_REVISION)
+    assert not sa.inspect(connection).has_table("conversation_forks")
+    connection.exec_driver_sql(
+        "INSERT INTO conversations (id,user_id,title,created_at,updated_at) VALUES "
+        "('origin','owner','Original',1,2), ('branch','owner','Branch',3,3)"
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO messages (id,conversation_id,role,content,at) "
+        "VALUES ('question','origin','user','Question',1), ('answer','origin','assistant','Answer',2)"
+    )
+    connection.commit()
+
+    command.upgrade(config, "head")
+    connection.commit()
+    assert _version(connection) == HEAD_REVISION
+    assert connection.exec_driver_sql(
+        "SELECT id,content FROM messages WHERE conversation_id='origin' ORDER BY at"
+    ).all() == [("question", "Question"), ("answer", "Answer")]
+    connection.commit()
+    connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+    fork = sa.Table("conversation_forks", sa.MetaData(), autoload_with=connection)
+    row = dict(user_id="owner", request_id="retry-1", conversation_id="branch",
+               origin_conversation_id="origin", origin_message_id="answer", edition_id="edition",
+               copied_turns=1, context_truncated=False, created_at=3.0)
+    connection.execute(fork.insert(), row)
+    with pytest.raises(sa.exc.IntegrityError):
+        with connection.begin_nested():
+            connection.execute(fork.insert(), {**row, "request_id": "retry-2"})
+    with pytest.raises(sa.exc.IntegrityError):
+        with connection.begin_nested():
+            connection.execute(fork.insert(), {**row, "conversation_id": "origin"})
+    connection.exec_driver_sql("DELETE FROM conversations WHERE id='origin'")
+    assert dict(connection.execute(fork.select()).mappings().one()) == row
+    connection.exec_driver_sql("DELETE FROM conversations WHERE id='branch'")
+    assert connection.execute(fork.select()).all() == []
+
+
+def test_fork_upgrade_rejects_incompatible_precreated_table(migration_env):
+    config, connection = migration_env
+    command.upgrade(config, FORK_PARENT_REVISION)
+    connection.exec_driver_sql("CREATE TABLE conversation_forks (conversation_id INTEGER PRIMARY KEY)")
+    connection.commit()
+    with pytest.raises(RuntimeError, match="conversation_forks 表结构不兼容"):
+        command.upgrade(config, "head")
+    assert _version(connection) == FORK_PARENT_REVISION
+
+
+def test_fork_upgrade_restores_lookup_index_for_precreated_table(migration_env):
+    config, connection = migration_env
+    command.upgrade(config, FORK_PARENT_REVISION)
+    connection.execute(sa.schema.CreateTable(database.Base.metadata.tables["conversation_forks"]))
+    connection.commit()
+
+    command.upgrade(config, "head")
+    indexes = {index["name"]: index for index in sa.inspect(connection).get_indexes("conversation_forks")}
+    assert indexes["ix_conversation_forks_origin"]["column_names"] == [
+        "user_id", "origin_conversation_id", "origin_message_id", "created_at", "conversation_id",
+    ]
 
 
 def test_journal_upgrade_from_previous_head_preserves_knowledge(migration_env):

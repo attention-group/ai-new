@@ -102,14 +102,17 @@ func insertConversation(ctx context.Context, conn conversationInsert, userID str
 }
 
 type conversationSummary struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	ForkEditionID string `json:"fork_edition_id,omitempty"`
 }
 
 func (s chatStore) listConversations(ctx context.Context, userID string) ([]conversationSummary, error) {
 	rows, err := s.read.QueryContext(ctx, `
-        SELECT id, title FROM conversations WHERE user_id = ?
-        ORDER BY updated_at DESC, created_at DESC, id DESC`, userID)
+        SELECT c.id, c.title, COALESCE(f.edition_id, '') FROM conversations AS c
+        LEFT JOIN conversation_forks AS f ON f.conversation_id = c.id AND f.user_id = c.user_id
+        WHERE c.user_id = ?
+        ORDER BY c.updated_at DESC, c.created_at DESC, c.id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +120,7 @@ func (s chatStore) listConversations(ctx context.Context, userID string) ([]conv
 	items := []conversationSummary{}
 	for rows.Next() {
 		var item conversationSummary
-		if err := rows.Scan(&item.ID, &item.Title); err != nil {
+		if err := rows.Scan(&item.ID, &item.Title, &item.ForkEditionID); err != nil {
 			return nil, err
 		}
 		items = append(items, item)

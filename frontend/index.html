@@ -224,6 +224,26 @@
     }
     .history-workspace :focus-visible, [data-history-target="true"] { outline: 2px solid var(--primary); outline-offset: 3px; }
     .ticket-drawer::backdrop { background: #152d2673; }
+    .fork-provenance { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; padding: 0 22px 8px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+    .fork-provenance[hidden], .fork-provenance [hidden] { display: none; }
+    .fork-provenance p { flex: 1 1 180px; min-width: 0; }
+    .chat-fork-dialog { width: min(550px, 100%); }
+    .chat-fork-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; margin: 0 0 12px; }
+    .chat-fork-meta dt { color: var(--muted); font-size: 13px; padding-top: 2px; }
+    .chat-fork-meta dd { margin: 0; }
+    #chatForkPreview h3 { font-size: 14px; margin: 12px 0 6px; }
+    .chat-fork-excerpt { white-space: pre-wrap; line-height: 1.6; border: 1px solid var(--border); background: var(--surface); padding: 9px 12px; border-radius: 9px; }
+    #chatForkContext { margin-top: 14px; }
+    #chatForkWarning, #chatForkStatus { margin-top: 7px; font-size: 13px; color: var(--muted); }
+    .chat-fork-branches { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 14px; }
+    .chat-fork-branches h3 { font-size: 14px; }
+    #chatForkBranchStatus { margin: 6px 0; font-size: 13px; color: var(--muted); }
+    #chatForkBranchList { display: grid; gap: 6px; margin: 8px 0; list-style: none; }
+    .chat-fork-branch { display: grid; gap: 3px; }
+    .chat-fork-branch-choice { width: 100%; text-align: start; white-space: normal; }
+    .chat-fork-branch-meta { color: var(--muted); font-size: 12px; }
+    .chat-fork-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 18px; background: white; border-top: 1px solid var(--border); }
+    [data-fork-origin="true"] { outline: 2px solid var(--primary); outline-offset: 3px; border-radius: 9px; }
     .drawer-head, .ticket-toolbar, .ticket-detail-header {
       display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
     }
@@ -514,6 +534,12 @@
             <button class="ticket-control" id="copyUnsaved" type="button" hidden>复制未保存内容</button>
             <a id="reloginLink" href="/login" hidden style="white-space:nowrap">重新登录</a>
           </div>
+          <p id="forkJumpStatus" class="fork-provenance" role="status" hidden></p>
+          <section id="forkProvenance" class="fork-provenance" aria-label="分支来源" hidden>
+            <p id="forkOriginSummary"></p>
+            <button id="visitForkOrigin" class="ticket-control" type="button" hidden>回到原回答</button>
+            <button id="retryForkOrigin" class="ticket-control" type="button" hidden>重试读取</button>
+          </section>
           <section id="handoffPanel" class="handoff-panel" aria-label="转人工工单" hidden>
             <div id="handoffForm">
               <label for="handoffDescription">请确认要交给客服的问题</label>
@@ -601,6 +627,40 @@
       </div>
     </form>
   </dialog>
+  <dialog class="ticket-drawer chat-fork-dialog" id="chatForkDialog" aria-labelledby="chatForkTitle">
+    <header class="drawer-head">
+      <h2 id="chatForkTitle">从这条回答继续排查</h2>
+    </header>
+    <div class="drawer-body">
+      <section id="chatForkPreview" aria-label="分支预览" hidden>
+        <dl class="chat-fork-meta">
+          <dt>原会话</dt><dd id="chatForkOrigin"></dd>
+          <dt>咨询版本</dt><dd id="chatForkEdition"></dd>
+        </dl>
+        <h3>原问题</h3>
+        <p id="chatForkQuestion" class="chat-fork-excerpt"></p>
+        <h3>作为起点的回答</h3>
+        <p id="chatForkAnswer" class="chat-fork-excerpt"></p>
+        <p id="chatForkContext"></p>
+        <p id="chatForkWarning" hidden></p>
+      </section>
+      <p id="chatForkStatus" role="status"></p>
+      <section id="chatForkBranches" class="chat-fork-branches" aria-labelledby="chatForkBranchesTitle" hidden>
+        <h3 id="chatForkBranchesTitle">已有排查分支</h3>
+        <p id="chatForkBranchStatus" role="status"></p>
+        <ul id="chatForkBranchList"></ul>
+        <div class="ticket-toolbar">
+          <button class="ticket-control" id="chatForkBranchMore" type="button" hidden>加载更多分支</button>
+          <button class="ticket-control" id="chatForkBranchRetry" type="button" hidden>重试读取分支</button>
+        </div>
+      </section>
+    </div>
+    <footer class="chat-fork-actions">
+      <button class="ticket-control" id="chatForkCancel" type="button" autofocus>取消</button>
+      <button class="ticket-control ticket-primary" id="chatForkConfirm" type="button" disabled>创建分支</button>
+    </footer>
+  </dialog>
+
   <dialog class="knowledge-reader" id="sourceDrawer" aria-labelledby="sourceTitle">
     <header class="knowledge-reader-head">
       <h2 id="sourceTitle">参考资料</h2>
@@ -624,6 +684,7 @@
 
   <script src="/assets/chat-recovery.js"></script>
   <script src="/assets/knowledge-links.js"></script>
+  <script src="/assets/chat-fork.js"></script>
   <script src="/assets/chat-history-workspace.js"></script>
   <script>
     // ---- 登录守卫 ----
@@ -740,6 +801,19 @@
         });
       });
       actions.replaceChildren(helpful, unhelpful, handoff, saveHistory);
+      if (message.edition_id) {
+        const fork = supportButton('开分支继续', 'answer-fork');
+        const originID = conversationID;
+        fork.setAttribute('aria-haspopup', 'dialog');
+        fork.setAttribute('aria-controls', 'chatForkDialog');
+        fork.disabled = !canOpenFork();
+        fork.addEventListener('click', () => {
+          if (canOpenFork() && originID === conversationID) {
+            chatFork.open(fork, {conversationID: originID, messageID: message.id});
+          }
+        });
+        actions.appendChild(fork);
+      }
 
       const details = document.createElement('div');
       details.className = 'rating-details';
@@ -863,8 +937,8 @@
     let activeTicket;
     let ticketPoll;
 
-    function ticketRequestJSON(path, body, timeout = 12000) {
-      return sessionRequestJSON(path, {method: body ? 'POST' : 'GET', data: body, timeout});
+    function ticketRequestJSON(path, body, timeout = 12000, signal) {
+      return sessionRequestJSON(path, {method: body ? 'POST' : 'GET', data: body, timeout, signal});
     }
 
     async function sessionRequestJSON(path, {method = 'GET', data: payload, signal, timeout = 12000} = {}) {
@@ -1503,6 +1577,9 @@
     let pageActive = true;
     let loginRequired = false;
     const canUseSession = () => pageActive && !loginRequired;
+    const forkSessionActive = () => canUseSession() && localStorage.getItem('token') === token;
+    const canOpenFork = () => forkSessionActive() && Boolean(conversationID) && !recovery.sending &&
+      !creatingConversation && !loadingConversations && !activeHandoff;
     const canOpenHistoryWorkspace = () => canUseSession() && !recovery.sending && !activeHandoff?.sending &&
       !creatingConversation && !loadingConversations;
 
@@ -1518,6 +1595,8 @@
       document.getElementById('consultEdition').disabled = busy || loginRequired;
       sendBtn.disabled = busy || loginRequired || creatingConversation || loadingConversations;
       const handoffSending = Boolean(activeHandoff?.sending);
+      for (const button of log.querySelectorAll('.answer-fork')) button.disabled = !canOpenFork();
+      visitForkOrigin.disabled = !canOpenFork();
       conversationSelect.disabled = handoffSending;
       for (const choice of conversationList.children) choice.disabled = handoffSending;
       createConversationButton.disabled = handoffSending || recovery.sending || loginRequired || creatingConversation || loadingConversations;
@@ -1534,6 +1613,8 @@
     function requireRelogin(message) {
       if (loginRequired) return;
       loginRequired = true;
+      chatFork.close();
+      forkRead?.abort();
       historyWorkspace.close();
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       if (activeTicket) {
@@ -1603,6 +1684,7 @@
     const createConversationButton = document.getElementById('createConversation');
     const conversationDrafts = new Map();
     let conversations = [];
+    let listedConversationIDs = new Set();
     let conversationID = '';
     let creatingConversation = false;
     let loadingConversations = true;
@@ -1640,6 +1722,7 @@
       closeHandoffButton.textContent = '取消';
       closeHandoffButton.disabled = false;
       handoffDescription.focus();
+      updateControls(recovery.sending || recovery.syncing);
     }
 
     function closeHandoff(restoreFocus) {
@@ -1648,6 +1731,7 @@
       handoffPanel.hidden = true;
       openHandoffButton.setAttribute('aria-expanded', 'false');
       if (restoreFocus && opener) opener.focus();
+      updateControls(recovery.sending || recovery.syncing);
     }
 
     openHandoffButton.addEventListener('click', () => {
@@ -1677,6 +1761,7 @@
           try {
             const conversation = await ticketRequestJSON('/api/conversations', {});
             if (!canUseSession() || activeHandoff !== handoff) return;
+            listedConversationIDs.add(conversation.id);
             selectFirstConversation(conversation);
           } finally {
             creatingConversation = false;
@@ -1755,11 +1840,13 @@
       const data = await res.json();
       if (request !== conversationListRequest || !canUseSession()) return;
       conversations = data.conversations;
+      listedConversationIDs = new Set(conversations.map(item => item.id));
       if (!conversationID && conversations[0]?.id) {
         selectFirstConversation(conversations[0]);
         return;
       }
       renderConversations();
+      if (forkEditionForConversation()) applyConversationEdition(consultEdition.value);
     }
 
     function selectFirstConversation(item) {
@@ -1776,6 +1863,8 @@
       }
       if (!conversations.some(conversation => conversation.id === item.id)) conversations.unshift(item);
       renderConversations();
+      if (forkEditionForConversation()) applyConversationEdition(consultEdition.value);
+      refreshForkProvenance();
     }
 
     function showHistoricalTarget() {
@@ -1805,7 +1894,7 @@
       switchConversation(id, jump);
     }
 
-    function switchConversation(id, historyJump = null) {
+    function switchConversation(id, historyJump = null, originMessageID = '') {
       if (!canUseSession() || activeHandoff?.sending || recovery.sending || creatingConversation || id === conversationID) {
         conversationSelect.value = conversationID;
         return;
@@ -1818,6 +1907,11 @@
         uncertain: recovery.uncertain, retained: [...uncertainTexts.children],
       });
       conversationID = id;
+      pendingOrigin = originMessageID;
+      forkJumpStatus.hidden = true;
+      forkJumpStatus.textContent = '';
+      forkAnswerTargets.clear();
+      focusedOrigin = null;
       requestedHistoryJump = historyJump;
       historyMessageTargets.clear();
       historyFocusedTarget = null;
@@ -1837,7 +1931,8 @@
       latestSupportQuestion = null;
       addBubble(addAiContainer(false), '请输入问题，开始对话。');
       renderConversations();
-      restoreConsultEdition(draft?.editionID);
+      applyConversationEdition(draft?.editionID);
+      refreshForkProvenance();
       recovery.sync();
     }
 
@@ -1851,6 +1946,7 @@
         if (!canUseSession()) return;
         conversationListRequest++;
         conversations = [item, ...conversations];
+        listedConversationIDs.add(item.id);
         creatingConversation = false;
         switchConversation(item.id);
       } catch {
@@ -1863,6 +1959,8 @@
 
     const consultEdition = document.getElementById('consultEdition');
     const consultationProducts = new Map();
+    const knownEditionLabels = new Map();
+    let productsLoaded = false;
     const historyEditionLabels = new Map();
     const productQuestions = document.getElementById('productQuestions');
     const supportQuestions = {
@@ -1916,7 +2014,10 @@
         const {items} = await response.json();
         for (const item of items) {
           const label = item.product ? item.product + ' · ' + item.version : '待关联产品 · ' + item.version;
-          if (item.edition_id) historyEditionLabels.set(item.edition_id, label);
+          if (item.edition_id) {
+            knownEditionLabels.set(item.edition_id, label);
+            historyEditionLabels.set(item.edition_id, label);
+          }
           const line = document.createElement('li');
           const expiry = new Date(item.expires_at * 1000).toLocaleDateString();
           line.textContent = label + '（' + (item.can_ask ? '可咨询' : '不可咨询') +
@@ -1930,7 +2031,9 @@
             consultationProducts.set(item.edition_id, item.product || item.version);
           }
         }
-        restoreConsultEdition(consultEdition.value);
+        productsLoaded = true;
+        applyConversationEdition(consultEdition.value);
+        renderForkProvenance();
         if (!items.length) list.textContent = '暂无订单';
       } catch {
         list.textContent = '购买记录暂不可用';
@@ -1966,7 +2069,10 @@
           selectFirstConversation({id: restoredConversationID});
           refreshConversationTickets();
         }
-        if (!messages.length) return; // 未落库时保留欢迎语或结果不确定的本地消息。
+        if (!messages.length) {
+          reportMissingForkOrigin();
+          return;
+        } // 未落库时保留欢迎语或结果不确定的本地消息。
         const lastQuestion = messages.findLast(message => message.role === 'user');
         const lastAnswer = messages.at(-1);
         latestSupportQuestion = lastQuestion ? {question: lastQuestion.content,
@@ -1976,12 +2082,13 @@
             const message = messages[index];
             return message.id === previous.id && message.role === previous.role && message.content === previous.content
               && message.question_message_id === previous.question_message_id
+              && message.edition_id === previous.edition_id
               && JSON.stringify(message.feedback) === JSON.stringify(previous.feedback)
               && JSON.stringify(message.sources) === JSON.stringify(previous.sources);
           });
         const firstNewMessage = canReuse ? renderedHistory.length : 0;
         if (firstNewMessage === messages.length) {
-          showHistoricalTarget();
+          if (!focusForkOrigin()) showHistoricalTarget();
           return;
         }
         const previousTop = chatScroll.scrollTop;
@@ -1989,6 +2096,8 @@
         if (!canReuse) {
           log.replaceChildren();
           answerTicketSlots.clear();
+          forkAnswerTargets.clear();
+          focusedOrigin = null;
           historyMessageTargets.clear();
           historyFocusedTarget = null;
         }
@@ -2002,14 +2111,17 @@
             if (message.id) historyMessageTargets.set(message.id, body);
           } else if (message.role === 'assistant') {
             const body = addAiContainer(false);
-            if (message.id) historyMessageTargets.set(message.id, body);
+            if (message.id) {
+              forkAnswerTargets.set(message.id, body);
+              historyMessageTargets.set(message.id, body);
+            }
             addBubble(body, message.content);
             addSources(body, message.sources, false);
             addAnswerFeedback(body, message, questions.get(message.question_message_id) ?? question);
           }
         }
         renderedHistory = messages;
-        if (showHistoricalTarget()) return;
+        if (focusForkOrigin() || showHistoricalTarget()) return;
         if (atBottom) scrollBottom();
         else {
           chatScroll.scrollTop = previousTop;
@@ -2019,6 +2131,192 @@
       onStatus: showStatus,
       onBusy: updateControls,
     });
+    const forkProvenance = document.getElementById('forkProvenance');
+    const forkOriginSummary = document.getElementById('forkOriginSummary');
+    const forkJumpStatus = document.getElementById('forkJumpStatus');
+    const visitForkOrigin = document.getElementById('visitForkOrigin');
+    const retryForkOrigin = document.getElementById('retryForkOrigin');
+    const forkDetails = new Map();
+    const forkAnswerTargets = new Map();
+    const chosenForkEditions = new Map();
+    let forkRead;
+    let forkLookupFailed = false;
+    let pendingOrigin = '';
+    let focusedOrigin = null;
+
+    const forkPath = '/api/conversation/fork';
+    function requestFork(path, {body, signal} = {}) {
+      return ticketRequestJSON(path, body, 12000, signal);
+    }
+
+    function renderForkProvenance() {
+      const branch = forkDetails.get(conversationID);
+      forkProvenance.hidden = !branch && !forkLookupFailed;
+      retryForkOrigin.hidden = !forkLookupFailed;
+      visitForkOrigin.hidden = !branch?.origin_available;
+      if (!branch) {
+        forkOriginSummary.textContent = forkLookupFailed ? '分支来源暂时无法读取。' : '';
+        return;
+      }
+      const origin = branch.origin_title || '原会话';
+      const edition = knownEditionLabels.get(branch.edition_id) || branch.edition_id;
+      const productStatus = productsLoaded && !consultationProducts.has(branch.edition_id)
+        ? ' · 原咨询版本当前不可用' : '';
+      forkOriginSummary.textContent = '分支自「' + origin + '」 · ' + edition + ' · 保留 ' + branch.copied_turns + ' 轮问答' +
+        (branch.origin_available ? '' : ' · 原回答已不可用') + productStatus;
+    }
+
+    function forkEditionForConversation() {
+      return forkDetails.get(conversationID)?.edition_id ||
+        conversations.find(item => item.id === conversationID)?.fork_edition_id;
+    }
+
+    function applyConversationEdition(preferred) {
+      const branchEdition = forkEditionForConversation();
+      if (!branchEdition) {
+        restoreConsultEdition(preferred);
+        return;
+      }
+      const edition = chosenForkEditions.has(conversationID)
+        ? chosenForkEditions.get(conversationID)
+        : branchEdition;
+      consultEdition.value = consultationProducts.has(edition) ? edition : '';
+      updateProductQuestions();
+    }
+
+    async function refreshForkProvenance() {
+      const selected = conversationID;
+      forkRead?.abort();
+      forkLookupFailed = false;
+      renderForkProvenance();
+      if (!selected || !forkSessionActive()) return;
+      const controller = new AbortController();
+      forkRead = controller;
+      const current = () => forkRead === controller && conversationID === selected && forkSessionActive();
+      try {
+        const data = await requestFork(forkPath + '?branch_id=' + encodeURIComponent(selected), {signal: controller.signal});
+        if (!current()) return;
+        if (data?.id !== selected || !data.edition_id || !data.origin_conversation_id) {
+          throw new Error('分支信息响应无效');
+        }
+        forkDetails.set(selected, data);
+        applyConversationEdition(consultEdition.value);
+      } catch (error) {
+        if (!current()) return;
+        if (error.status === 404) forkDetails.delete(selected);
+        else forkLookupFailed = true;
+      } finally {
+        if (current()) {
+          forkRead = undefined;
+          renderForkProvenance();
+        }
+      }
+    }
+
+    function reportMissingForkOrigin() {
+      if (!pendingOrigin) return;
+      pendingOrigin = '';
+      forkJumpStatus.textContent = '当前会话中没有找到原回答。';
+      forkJumpStatus.hidden = false;
+    }
+
+    function focusForkOrigin() {
+      if (!pendingOrigin) return false;
+      const target = forkAnswerTargets.get(pendingOrigin);
+      if (!target) {
+        reportMissingForkOrigin();
+        return false;
+      }
+      pendingOrigin = '';
+      focusedOrigin?.setAttribute('data-fork-origin', 'false');
+      focusedOrigin = target;
+      target.setAttribute('data-fork-origin', 'true');
+      target.setAttribute('tabindex', '-1');
+      target.scrollIntoView({block:'center'});
+      target.focus({preventScroll:true});
+      updateJumpLatest();
+      return true;
+    }
+
+    function rememberFork(item, opener) {
+      if (!forkSessionActive() || !item.id) return;
+      forkDetails.set(item.id, item);
+      conversationListRequest++;
+      conversations = [{...item, fork_edition_id: item.edition_id}, ...conversations.filter(conversation => conversation.id !== item.id)];
+      listedConversationIDs.add(item.id);
+      switchConversation(item.id);
+      if (conversationID === item.id) {
+        renderForkProvenance();
+        input.focus();
+      } else {
+        opener?.focus();
+        renderConversations();
+        showStatus('排查分支已创建，可从会话列表打开。');
+      }
+    }
+
+    function createForkRequestCache() {
+      const key = 'ai-new:pending-forks:' + String(me.id);
+      const memory = new Map();
+
+      function storedEntries() {
+        try {
+          const value = JSON.parse(window.sessionStorage.getItem(key) || '[]');
+          return Array.isArray(value) ? value.filter(entry =>
+            Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string') : [];
+        } catch {
+          return [];
+        }
+      }
+
+      function update(id, value) {
+        if (value) memory.set(id, value);
+        else memory.delete(id);
+        try {
+          const entries = storedEntries().filter(item => item[0] !== id);
+          if (value) entries.push([id, value]);
+          window.sessionStorage.setItem(key, JSON.stringify(entries.slice(-24)));
+        } catch {}
+      }
+
+      return {
+        get(id) { return memory.get(id) || storedEntries().find(entry => entry[0] === id)?.[1]; },
+        set(id, value) { update(id, value); },
+        delete(id) { update(id, ''); },
+      };
+    }
+
+    const chatFork = createChatFork({
+      dialog: document.getElementById('chatForkDialog'),
+      request: requestFork,
+      onCreated: rememberFork,
+      editionLabel: id => knownEditionLabels.get(id),
+      isActive: forkSessionActive,
+      makeRequestID: () => window.crypto.randomUUID(),
+      requestCache: createForkRequestCache(),
+    });
+    visitForkOrigin.addEventListener('click', () => {
+      const branch = forkDetails.get(conversationID);
+      if (!canOpenFork() || !branch?.origin_available) return;
+      if (!conversations.some(item => item.id === branch.origin_conversation_id)) {
+        conversations.push({id: branch.origin_conversation_id, title: branch.origin_title});
+      }
+      switchConversation(branch.origin_conversation_id, null, branch.origin_message_id);
+    });
+    retryForkOrigin.addEventListener('click', refreshForkProvenance);
+    consultEdition.addEventListener('change', () => {
+      chosenForkEditions.set(conversationID, consultEdition.value);
+    });
+    window.addEventListener('storage', event => {
+      if ((event.key !== null && event.key !== 'token') || localStorage.getItem('token') === token) return;
+      chatFork.close();
+      forkRead?.abort();
+      forkRead = undefined;
+      forkDetails.clear();
+      forkLookupFailed = false;
+      renderForkProvenance();
+    });
+
     const openHistoryWorkspaceButton = document.getElementById('openHistoryWorkspace');
     const isHistorySessionActive = () => canUseSession() && localStorage.getItem('token') === token;
     const historyWorkspace = createChatHistoryWorkspace({
@@ -2038,10 +2336,16 @@
       if (canOpenHistoryWorkspace()) historyWorkspace.open(openHistoryWorkspaceButton);
     });
 
-    syncBtn.addEventListener('click', () => { recovery.sync(); refreshConversationTickets(); });
+    syncBtn.addEventListener('click', () => {
+      recovery.sync();
+      refreshConversationTickets();
+      refreshForkProvenance();
+    });
     document.getElementById('cancelHistory').addEventListener('click', () => recovery.cancelSync());
     window.addEventListener('pagehide', () => {
       pageActive = false;
+      chatFork.close();
+      forkRead?.abort();
       historyWorkspace.close();
       clearTimeout(ticketPoll);
       recovery.cancelSync();
@@ -2053,6 +2357,7 @@
         return;
       }
       pageActive = true;
+      refreshForkProvenance();
       recovery.sync();
       refreshOpenTicket(true);
     });
@@ -2142,7 +2447,7 @@
           } else if (event === 'done') {
             if (typeof payload.reply === 'string') reply = payload.reply;
             if (!reply) throw new Error('stream empty');
-            return {reply, sources, trace: payload.trace || [], suggest: Boolean(payload.suggest_ticket),
+            return {reply, sources, editionID: payload.edition_id, trace: payload.trace || [], suggest: Boolean(payload.suggest_ticket),
               messageID: payload.message_id, savedConversationID: payload.conversation_id};
           } else if (event === 'error') {
             throw new Error(payload.message || 'stream error');
@@ -2157,6 +2462,16 @@
       const text = retry ? retry.text : input.value.trim();
       if (!text || creatingConversation || loadingConversations || (retry && retry.conversationID !== conversationID)) return;
       const editionID = consultEdition.value;
+      if (!retry && conversationID && !listedConversationIDs.has(conversationID) && !forkEditionForConversation() &&
+          (forkRead || forkLookupFailed) && !chosenForkEditions.has(conversationID)) {
+        showStatus(forkRead ? '正在核对原咨询版本，草稿已保留。' : '暂时无法核对原咨询版本，请手动选择版本。');
+        return;
+      }
+      if (!retry && !editionID && forkEditionForConversation()) {
+        showStatus('请选择可咨询的产品版本，再继续分支排查。');
+        consultEdition.focus();
+        return;
+      }
       const key = retry?.key || chatTurnKey(conversationID, editionID, text);
       const previous = pendingChatTurns.get(key);
       if (retry && previous !== retry) return;
@@ -2188,6 +2503,7 @@
       let uncertain = false;
       let rejected = false;
       let messageID;
+      let answerEditionID;
       let savedConversationID;
       try {
         // 只有明确不支持流式时才走普通接口。断线后的保存状态需要通过历史确认。
@@ -2199,6 +2515,7 @@
           sources = streamed.sources;
           trace = streamed.trace;
           messageID = streamed.messageID;
+          answerEditionID = streamed.editionID;
           savedConversationID = streamed.savedConversationID;
         } else {
           const res = await fetch('/api/chat', { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: attempt.payload });
@@ -2212,6 +2529,7 @@
           sources = data.sources || [];
           trace = data.trace || [];
           messageID = data.message_id;
+          answerEditionID = data.edition_id;
           savedConversationID = data.conversation_id;
         }
         pendingChatTurns.delete(key);
@@ -2260,7 +2578,10 @@
         refreshConversationTickets();
       }
       if (!rejected) latestSupportQuestion = {question: text, messageID};
-      if (messageID) addAnswerFeedback(body, {id: messageID}, text, suggest);
+      if (messageID) {
+        forkAnswerTargets.set(messageID, body);
+        addAnswerFeedback(body, {id: messageID, edition_id: answerEditionID}, text, suggest);
+      }
 
       if (suggest && !messageID) {
         if (!conversationID && !uncertain) {

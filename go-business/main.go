@@ -70,6 +70,8 @@ func main() {
 	mux.HandleFunc("GET /public/api/conversation", chat.handleConversation)
 	mux.HandleFunc("GET /public/api/conversations", chat.handleConversationCollection)
 	mux.HandleFunc("POST /public/api/conversations", chat.handleConversationCollection)
+	mux.HandleFunc("GET /public/api/conversation/fork", chat.handleChatFork)
+	mux.HandleFunc("POST /public/api/conversation/fork", chat.handleChatFork)
 	mux.HandleFunc("POST /public/api/conversation/search", chat.handleHistorySearch)
 	mux.HandleFunc("GET /public/api/conversation/context", chat.handleHistoryContext)
 	mux.HandleFunc("GET /public/api/conversation/saved", chat.handleSavedHistoryCollection)

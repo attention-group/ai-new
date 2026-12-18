@@ -61,6 +61,8 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
   const calls=[], timers=[], timeouts=[], browser=new Element(), storage=new Map([
     ['token','test-token'],['user',JSON.stringify({id:'u',name:'客户',role:'customer'})],
   ]);
+  const sessionStore = new Map();
+  browser.sessionStorage={getItem:key=>sessionStore.get(key),setItem:(key,value)=>sessionStore.set(key,value)};
   browser.location={href:'/'};
   browser.crypto=webcrypto;
   let reloads=0;
@@ -70,7 +72,9 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
     addEventListener(){}, createElement:tag=>new Element(tag), createTextNode:text=>Object.assign(new Element('#text'), {textContent:text}),
     querySelector:selector=>selector==='.chat-scroll'?chatScroll:new Element(), querySelectorAll:()=>[]};
   elements.sourceContent.ownerDocument=document;
-  const context=vm.createContext({console, navigator, AbortController, TextDecoder, URL, clearTimeout(){}, window:browser, document,
+  elements.chatForkDialog.ownerDocument=document;
+  elements.chatForkDialog.querySelector=selector=>elements[selector.slice(1)];
+  const context=vm.createContext({console, navigator, AbortController, TextDecoder, URL, URLSearchParams, clearTimeout(){}, window:browser, document,
     localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     AbortSignal:{timeout:budget=>{
       const signal={budget,throwIfAborted(){}};
@@ -88,13 +92,14 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
       if(url==='/api/chat')return json({reply:'answer',sources:[],trace:[],suggest_ticket:false});
       if(url==='/api/order')return json({order:null});
       if(url==='/api/conversations')return json({conversations:[]});
+      if(url.startsWith('/api/conversation/fork?branch_id='))return json({detail:'分支不存在'},404);
       if(url==='/api/tickets' && !options.method)return json({tickets:[],total:0,page:1,pages:0});
       throw Error('unexpected URL '+url);
     },
   });
   const scripts=[...html.matchAll(/<script(?: src="([^"]+)")?>([\s\S]*?)<\/script>/g)];
   assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),[
-    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js',
+    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-fork.js','/assets/chat-history-workspace.js',
   ]);
   for (const [,src,inline] of scripts) {
     if (src === '/assets/chat-history-workspace.js') {
@@ -103,7 +108,8 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
       vm.runInContext(src?fs.readFileSync(path.join(root,src.replace('/assets/','')),'utf8'):inline,context,{filename:src||'index-inline.js'});
     }
   }
-  return {elements,calls,browser,navigator,timers,timeouts,storage,chatScroll,historyOpens,fillAndSend:context.fillAndSend,openHistoryMessage:context.openHistoryMessage,get reloads(){return reloads;},
+  return {elements,calls,browser,navigator,timers,timeouts,storage,sessionStore,chatScroll,historyOpens,
+    fillAndSend:context.fillAndSend,openHistoryMessage:context.openHistoryMessage,get reloads(){return reloads;},
     async retry(){assert.ok(timers.length);timers.shift()();await settle();}};
 }
 const reads = calls => calls.filter(x=>x.url.startsWith('/api/conversation?'));
@@ -1132,6 +1138,135 @@ test('creating and switching conversations isolates history, drafts and newly se
   assert.match(e.chatLog.textContent, /第一条会话原文/);
   assert.doesNotMatch(e.chatLog.textContent, /第二条会话的新问题/);
   assert.equal(e.msgInput.value, '第一条会话草稿');
+});
+
+test('forking an older answer reuses a pending request and returns to the exact origin without losing either draft', async () => {
+  let createAttempts = 0;
+  const branch = {
+    id:'branch', title:'分支 · 导出目录报错', edition_id:'pro',
+    origin_conversation_id:'original', origin_title:'导出问题', origin_message_id:'old-a',
+    origin_available:true, copied_turns:1, context_truncated:false,
+  };
+  const old = [
+    {id:'old-q',role:'user',content:'导出目录报错'},
+    {id:'old-a',role:'assistant',content:'请核对共享目录权限',edition_id:'pro',question_message_id:'old-q'},
+    {id:'recent-q',role:'user',content:'其他导出错误码'},
+    {id:'recent-a',role:'assistant',content:'后续另一条解答',edition_id:'pro',question_message_id:'recent-q'},
+  ];
+  const initial = [
+    {...old[0],id:'branch-q'},
+    {...old[1],id:'branch-a',question_message_id:'branch-q'},
+  ];
+  const {elements:e,calls,sessionStore} = page((url, options) => {
+    if (url === '/api/conversations') return json({conversations:[
+      {id:'original',title:'导出问题'}, ...createAttempts ? [branch] : [],
+    ]});
+    if (url === '/api/my-products') return json({items:[
+      {edition_id:'pro',product:'演示软件',version:'专业版',can_ask:true},
+      {edition_id:'lite',product:'演示软件',version:'基础版',can_ask:true},
+    ]});
+    if (url.startsWith('/api/conversation?')) {
+      const selected = new URLSearchParams(url.split('?')[1]).get('conversation_id');
+      const messages = selected === 'branch' ? initial : old;
+      return json({messages,total:messages.length,conversation_id:selected});
+    }
+    if (url === '/api/conversation/fork?branch_id=branch') return json(branch);
+    if (url.includes('view=branches')) return json({items:createAttempts ? [branch] : [],next_cursor:''});
+    if (url.startsWith('/api/conversation/fork?conversation_id=')) {
+      return json({...branch,question:old[0].content,answer:old[1].content,can_create:true});
+    }
+    if (url === '/api/conversation/fork' && options.method === 'POST') {
+      if (++createAttempts === 1) throw new Error('response lost');
+      return json(branch);
+    }
+  });
+  await settle();
+  e.msgInput.value = '原会话未发送草稿';
+  e.consultEdition.value = 'lite';
+  await e.chatLog.querySelector('.answer-fork').emit('click');
+  assert.match(e.chatForkAnswer.textContent,/共享目录权限/);
+  await e.chatForkConfirm.emit('click');
+  assert.match(e.chatForkStatus.textContent,/结果待确认/);
+  assert.equal(e.msgInput.value,'原会话未发送草稿');
+  assert.match([...sessionStore.values()].join(' '),/old-a/);
+  await e.chatForkCancel.emit('click');
+  await e.chatLog.querySelector('.answer-fork').emit('click');
+  await e.chatForkConfirm.emit('click');
+  const writes = calls.filter(call=>call.url==='/api/conversation/fork').map(call=>JSON.parse(call.body));
+  assert.equal(writes.length,2);
+  assert.deepEqual(writes[0],writes[1]);
+  assert.equal(e.conversationSelect.value,'branch');
+  assert.equal(e.consultEdition.value,'pro');
+  assert.doesNotMatch(e.chatLog.textContent,/后续另一条解答/);
+  assert.match(e.forkOriginSummary.textContent,/导出问题/);
+  e.msgInput.value = '分支的草稿';
+  await e.visitForkOrigin.emit('click');
+  assert.equal(e.conversationSelect.value,'original');
+  assert.equal(e.msgInput.value,'原会话未发送草稿');
+  assert.equal(e.consultEdition.value,'lite');
+  const original = e.chatLog.querySelectorAll('.body').find(body=>body['data-fork-origin']==='true');
+  assert.match(original?.textContent,/共享目录权限/);
+  assert.equal(original?.focused,true);
+  await e.chatLog.querySelector('.answer-fork').emit('click');
+  const savedBranch = e.chatForkBranchList.querySelector('.chat-fork-branch-choice');
+  assert.ok(savedBranch, 'the existing branch is listed by its original answer');
+  await savedBranch.emit('click');
+  assert.equal(e.conversationSelect.value,'branch');
+  assert.equal(e.msgInput.value,'分支的草稿');
+  assert.equal(calls.filter(call=>call.url==='/api/conversation/fork').length,2);
+});
+
+
+test('an existing fork uses its listed edition even if optional provenance fails', async () => {
+  const branch = [{id:'fork',title:'继续排查',fork_edition_id:'pro'}];
+  const messages = [
+    {id:'q1',role:'user',content:'旧报错'},
+    {id:'a1',role:'assistant',content:'旧答复',edition_id:'pro'},
+  ];
+  let sends = 0;
+  const {elements:e,calls} = page(url => {
+    if (url === '/api/chat' && ++sends === 1) throw new Error('response lost');
+    if (url === '/api/conversations') return json({conversations:branch});
+    if (url.startsWith('/api/conversation?')) {
+      return json({conversation_id:'fork',messages,total:messages.length});
+    }
+    if (url === '/api/conversation/fork?branch_id=fork') return json({detail:'暂不可用'},503);
+    if (url === '/api/my-products') return json({items:[
+      {edition_id:'lite',product:'应用',version:'基础版',can_ask:true},
+      {edition_id:'pro',product:'应用',version:'专业版',can_ask:true},
+    ]});
+  });
+  await settle();
+  assert.equal(e.consultEdition.value,'pro');
+  assert.equal(e.retryForkOrigin.hidden,false);
+  e.msgInput.value = '第二步怎么做';
+  await e.sendBtn.emit('click');
+  const first = calls.find(call=>call.url==='/api/chat');
+  assert.equal(JSON.parse(first.body).edition_id,'pro');
+  e.consultEdition.value = '';
+  await e.chatLog.querySelector('.retry-chat').emit('click');
+  assert.equal(sends,2);
+  assert.equal(calls.filter(call=>call.url==='/api/chat')[1].body,first.body);
+});
+
+test('an expired fork does not silently switch to the only other active edition', async () => {
+  const {elements:e,calls} = page(url => {
+    if (url === '/api/conversations') return json({conversations:[
+      {id:'fork',title:'继续排查',fork_edition_id:'pro'},
+    ]});
+    if (url.startsWith('/api/conversation?')) return json({conversation_id:'fork',messages:[],total:0});
+    if (url === '/api/conversation/fork?branch_id=fork') return json({detail:'暂不可用'},503);
+    if (url === '/api/my-products') return json({items:[
+      {edition_id:'lite',product:'应用',version:'基础版',can_ask:true},
+    ]});
+  });
+  await settle();
+  assert.equal(e.consultEdition.value,'');
+  e.msgInput.value = '还是不行';
+  await e.sendBtn.emit('click');
+  assert.equal(calls.some(call=>call.url==='/api/chat'),false);
+  assert.equal(e.msgInput.value,'还是不行');
+  assert.match(e.connectionStatus.textContent,/请选择可咨询的产品版本/);
 });
 
 test('opening a history result selects its conversation and exact message while preserving the other draft', async () => {
