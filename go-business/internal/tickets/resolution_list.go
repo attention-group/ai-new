@@ -5,9 +5,9 @@ import "aibusiness/internal/db"
 func (r *Repository) resolutionQueue(where, state string) string {
 	statuses := "'open','in_progress','transferred_human'"
 	activity := "COALESCE(outcome.reply_at, proposal.reply_at, candidates.created_at)"
-	match := "COALESCE(outcome.confirmed, 0) = 0"
+	match := "COALESCE(outcome.confirmed, 0) = 0 AND (candidates.status <> 'in_progress' OR outcome.id IS NOT NULL)"
 	if state == resolutionPending {
-		statuses = "'resolved'"
+		statuses = "'in_progress','resolved'"
 		activity = "COALESCE(proposal.reply_at, candidates.created_at)"
 		match = "outcome.id IS NULL"
 	}

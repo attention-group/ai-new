@@ -27,8 +27,8 @@ class Element {
   get isConnected() { return this.document.body.contains(this); }
 }
 
-function setup({respond, refresh, allowed = true, existingNote, onReopened} = {}) {
-  const ticket = {id: 'A/1', status: 'resolved', resolution: {
+function setup({respond, refresh, allowed = true, existingNote, onReopened, ticketStatus = 'in_progress'} = {}) {
+  const ticket = {id: 'A/1', status: ticketStatus, resolution: {
     id: 'solution-1', state: 'awaiting_confirmation', summary: '<b>已修复</b>', verification: '重新导出',
     at: 1700000000, replier: '客服小明',
   }};
@@ -74,6 +74,7 @@ test('legacy and noncurrent tickets omit the panel and terminal or unauthorized 
   assert.equal(button(closed, '确认已解决').visible, false);
   assert.equal(status(closed).textContent, '工单已关闭');
   assert.equal(button(setup({allowed: false}).render(), '问题仍在'), undefined);
+  assert.equal(button(setup({ticketStatus: 'resolved'}).render(), '问题仍在').visible, true);
 });
 
 test('confirm submits once across repeated taps and refreshes the selected ticket', async () => {

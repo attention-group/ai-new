@@ -199,6 +199,12 @@ func applyTransition(
 	if err := ValidateTransition(t.Status, string(target)); err != nil {
 		return err
 	}
+	if Status(t.Status) == StatusInProgress && target != StatusClosed && t.latestResolution()["state"] == resolutionPending {
+		return &TransitionError{
+			Code: CodeInvalidTransition, Message: "工单正在等待客户确认方案",
+			From: t.Status, To: string(target),
+		}
+	}
 
 	return writeTransition(ctx, tx, t, target, operator, reply)
 }

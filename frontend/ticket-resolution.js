@@ -188,7 +188,7 @@
       }
 
       const view = current = {key, snapshot, ticketID, resolutionID, state,
-        awaiting: allowed && status === 'resolved' && state === 'awaiting_confirmation'};
+        awaiting: allowed && (status === 'in_progress' || status === 'resolved') && state === 'awaiting_confirmation'};
       const section = view.section = node('section', '', 'ticket-resolution');
       const heading = node('h4', '解决方案');
       heading.tabIndex = -1;

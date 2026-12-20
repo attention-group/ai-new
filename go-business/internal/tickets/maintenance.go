@@ -42,12 +42,15 @@ func (w *Writer) CustomerReply(ctx context.Context, id, owner, requestID, conten
 	}
 	reply := map[string]any{"replier": ticket.UserName, "content": content, "at": nowSeconds(), "source": "customer", "request_id": requestID}
 	status := Status(ticket.Status)
+	if (status == StatusInProgress || status == StatusResolved) && ticket.latestResolution()["state"] == resolutionPending {
+		if reopen {
+			return ErrCustomerResolutionRequired
+		}
+		return ErrCustomerReplyClosed
+	}
 	if reopen {
 		if status != StatusResolved {
 			return ErrCustomerReopenState
-		}
-		if proposal := ticket.latestResolution(); proposal != nil && proposal["state"] == resolutionPending {
-			return ErrCustomerResolutionRequired
 		}
 		reply["reopen"] = true
 		if err := writeTransition(ctx, tx, ticket, StatusOpen, CleanOperator(ticket.UserName), reply); err != nil {

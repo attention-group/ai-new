@@ -57,6 +57,9 @@ func (w *Writer) ProposeResolution(ctx context.Context, id, operator, requestID,
 	if revision != ticket.resolutionRevision() {
 		return nil, ErrResolutionStale
 	}
+	if ticket.latestResolution()["state"] == resolutionPending {
+		return nil, ErrResolutionStale
+	}
 	if err := ValidateTransition(ticket.Status, string(StatusResolved)); err != nil {
 		return nil, err
 	}
@@ -69,7 +72,7 @@ func (w *Writer) ProposeResolution(ctx context.Context, id, operator, requestID,
 		"kind": resolutionProposalKind, "source": "human", "replier": operator, "at": nowSeconds(), "content": content,
 		"request_id": requestID, "resolution_id": requestID, "revision": revision, "summary": summary, "verification": verification,
 	}
-	if err := writeTransition(ctx, tx, ticket, StatusResolved, operator, reply); err != nil {
+	if err := writeTransition(ctx, tx, ticket, StatusInProgress, operator, reply); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -214,7 +217,7 @@ func (t *Ticket) readResolutions(limit int) []map[string]any {
 	}
 	if resolution != nil && resolution["state"] == resolutionPending {
 		switch Status(t.Status) {
-		case StatusResolved:
+		case StatusInProgress, StatusResolved:
 		case StatusClosed:
 			resolution["state"] = "closed"
 		default:

@@ -635,9 +635,9 @@
         return;
       }
       const canStart = t.status === 'open' || t.status === 'transferred_human';
-      const canResolve = canStart || t.status === 'in_progress';
-      const canDraft = t.status === 'resolved' || (t.status === 'closed' && t.resolution?.state === 'confirmed');
       const awaitingCustomer = t.resolution?.state === 'awaiting_confirmation';
+      const canResolve = !awaitingCustomer && (canStart || t.status === 'in_progress');
+      const canDraft = !awaitingCustomer && (t.status === 'resolved' || (t.status === 'closed' && t.resolution?.state === 'confirmed'));
       const busy = pendingTicketUpdates.has(t.id);
       const revision = freshDetail ? t.resolution_revision : null;
       const draft = resolutionDrafts.get(t.id);

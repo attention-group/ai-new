@@ -1064,9 +1064,9 @@
           }
           if (!firstLoad && nearBottom) ticketDetailView.scrollTop = ticketDetailView.scrollHeight;
         }
-        const pendingResolution = ticket.status === 'resolved' && ticket.resolution?.state === 'awaiting_confirmation';
+        const pendingResolution = ticket.resolution?.state === 'awaiting_confirmation';
         selected.reopen = ticket.status === 'resolved' && !pendingResolution;
-        ticketCompose.hidden = !selected.reopen && !replyableTickets.has(ticket.status);
+        ticketCompose.hidden = pendingResolution || (!selected.reopen && !replyableTickets.has(ticket.status));
         renderTicketSendAction(selected);
         refreshTicketDetail.hidden = true;
         if (document.visibilityState !== 'hidden') markTicketRead(ticket);

@@ -355,7 +355,7 @@ test('resolution queues clear the reply-only filter and bind distinct filters, p
     const filters = new URLSearchParams(url.split('?')[1]);
     const page = Number(filters.get('page'));
     const state = filters.get('resolution_state');
-    return json({tickets:[{...ticket, status:state === 'awaiting_confirmation' ? 'resolved' : ticket.status,
+    return json({tickets:[{...ticket,
       resolution:state ? {state, decision_note:state === 'reopened' ? '仍无法导出 <PDF>' : ''} : null}],
       page, total:24, pages:2, has_more:page === 1});
   }});
@@ -424,13 +424,13 @@ async function enterResolution(elements, summary, verification = '重新导出�
   await elements.resolutionVerification.emit('input');
 }
 
-test('staff explicitly send a Unicode-bounded public resolution and can still open a knowledge draft', async () => {
+test('staff send a Unicode-bounded resolution and wait for the customer before drafting knowledge', async () => {
   let ticket = {...resolutionTicket, resolution_revision:'first'};
   const {elements:e, calls} = page({handle(url, options) {
     if (url === '/api/tickets/T001') return json({ticket});
     if (url === resolutionPath) {
       const {summary, verification} = JSON.parse(options.body);
-      ticket = {...ticket, status:'resolved', resolution_revision:'second',
+      ticket = {...ticket, status:'in_progress', resolution_revision:'second',
         resolution:{id:'R1', summary, verification, replier:'客服', at:2, state:'awaiting_confirmation'}};
       return json({ticket});
     }
@@ -458,7 +458,7 @@ test('staff explicitly send a Unicode-bounded public resolution and can still op
   assert.deepEqual(data, {request_id:data.request_id, revision:'first', summary:'😀'.repeat(999) + '<', verification:'核对 <PDF>'});
   assert.match(e.detailPane.textContent, /等待客户确认/);
   assert.match(e.detailPane.textContent, /核对 &lt;PDF&gt;/);
-  assert.ok(e.draftTicketBtn);
+  assert.doesNotMatch(e.detailPane.textContent, /id="draftTicketBtn"|id="resolutionOpen"/);
 });
 
 test('a resolution conflict refreshes customer context and requires explicit review without losing the draft', async () => {
@@ -473,7 +473,7 @@ test('a resolution conflict refreshes customer context and requires explicit rev
     }
     if (url === resolutionPath) {
       const {summary, verification} = JSON.parse(options.body);
-      return json({ticket:{...ticket, status:'resolved', resolution_revision:'sent',
+      return json({ticket:{...ticket, status:'in_progress', resolution_revision:'sent',
         resolution:{id:'R1', summary, verification, replier:'客服', at:3, state:'awaiting_confirmation'}}});
     }
   }});
@@ -507,7 +507,7 @@ test('an uncertain resolution keeps the exact request through refresh and ticket
     if (url === '/api/tickets/T001') return json({ticket});
     if (url === '/api/tickets/T002') return json({ticket:other});
     if (url === resolutionPath && ++attempts === 1) {
-      ticket = {...ticket, status:'resolved', resolution_revision:'second',
+      ticket = {...ticket, status:'in_progress', resolution_revision:'second',
         resolution:{id:'R1', summary:'已恢复导出', verification:'', replier:'客服', at:2, state:'awaiting_confirmation'}};
       throw new TypeError('连接中断');
     }
@@ -528,7 +528,8 @@ test('an uncertain resolution keeps the exact request through refresh and ticket
   const [first, retry] = resolutionWrites(calls);
   assert.deepEqual(retry, first);
   assert.equal(e.resolutionForm, undefined);
-  assert.ok(e.draftTicketBtn);
+  assert.match(e.detailPane.textContent, /等待客户确认/);
+  assert.doesNotMatch(e.detailPane.textContent, /id="draftTicketBtn"/);
 });
 
 test('a detail refresh preserves an unsent draft and requires review if the customer changes the ticket', async () => {

@@ -46,13 +46,13 @@ func TestResolutionProposalRequiresCurrentRevision(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		requireResolution(t, proposed, "p1", resolutionPending, StatusResolved)
+		requireResolution(t, proposed, "p1", resolutionPending, StatusInProgress)
 	}
 	if _, err := writer.ProposeResolution(ctx, "T-1", "客服", "p1", fresh, "修改后的方案", "重试导出"); !errors.Is(err, ErrResolutionConflict) {
 		t.Fatalf("changed-payload error = %v", err)
 	}
 	detail = readResolutionDetail(t, repo, "T-1")
-	resolution := requireResolution(t, detail, "p1", resolutionPending, StatusResolved)
+	resolution := requireResolution(t, detail, "p1", resolutionPending, StatusInProgress)
 	if resolution["summary"] != "安装更新" || resolution["verification"] != "重试导出" || resolution["replier"] != "客服" || resolution["at"].(float64) <= 0 {
 		t.Fatalf("resolution = %#v", resolution)
 	}
@@ -109,7 +109,7 @@ func TestResolutionDecisionsMatchTheCurrentProposal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireResolution(t, replayed, "p2", resolutionPending, StatusResolved)
+	requireResolution(t, replayed, "p2", resolutionPending, StatusInProgress)
 	if _, err := writer.RespondResolution(ctx, "T-1", "u-1", "r1", "p1", "reopen", "变更理由"); !errors.Is(err, ErrResolutionConflict) {
 		t.Fatalf("changed-payload replay error = %v", err)
 	}
@@ -206,4 +206,80 @@ func requireResolution(t *testing.T, payload map[string]any, id, state string, s
 		t.Fatalf("status = %v, resolution = %#v; expected %s, %s/%s", payload["status"], payload["resolution"], status, id, state)
 	}
 	return resolution
+}
+
+func TestResolutionKeepsTicketActiveUntilCustomerConfirms(t *testing.T) {
+	ctx := t.Context()
+	for _, scenario := range []string{"duplicate while awaiting", "recurrence after confirmation", "filters and statistics"} {
+		t.Run(scenario, func(t *testing.T) {
+			writer, conn := newTestWriter(t)
+			repo := NewRepository(conn)
+			input := CreateInput{UserID: "u-1", UserName: "Customer", Description: "Cannot export"}
+			original, created, err := writer.Create(ctx, input)
+			if err != nil || !created {
+				t.Fatalf("create: created=%t err=%v", created, err)
+			}
+			id := original["id"].(string)
+			if _, err := writer.Confirm(ctx, id, "Customer"); err != nil {
+				t.Fatal(err)
+			}
+			revision := readResolutionDetail(t, repo, id)["resolution_revision"].(string)
+			if _, err := writer.ProposeResolution(ctx, id, "Support", "proposal", revision, "Update the app", "Retry export"); err != nil {
+				t.Fatal(err)
+			}
+
+			checkClassification := func(active, settled, samples int) {
+				t.Helper()
+				stats, _, err := repo.Statistics(ctx, input.UserID, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stats["active"].(map[string]any)["count"] != active ||
+					stats["settled"].(map[string]any)["count"] != settled ||
+					stats["handling_duration"].(map[string]any)["sample_size"] != samples {
+					t.Errorf("active=%v settled=%v durations=%v; want %d active, %d settled, %d samples",
+						stats["active"], stats["settled"], stats["handling_duration"], active, settled, samples)
+				}
+				activeFilter := ListFilter{UserID: input.UserID, Statuses: []string{"pending_confirm", "open", "in_progress", "transferred_human"}, Page: 1, Size: 10}
+				settledFilter := ListFilter{UserID: input.UserID, Statuses: []string{"resolved", "closed"}, Page: 1, Size: 10}
+				for _, item := range []struct {
+					filter ListFilter
+					count  int
+				}{{activeFilter, active}, {settledFilter, settled}} {
+					rows, total, err := repo.Page(ctx, item.filter)
+					if err != nil || total != item.count || len(rows) != item.count ||
+						(item.count == 1 && len(rows) == 1 && rows[0]["id"] != id) {
+						t.Errorf("filter %v: total=%d rows=%v error=%v; want %d", item.filter.Statuses, total, rows, err, item.count)
+					}
+				}
+			}
+
+			if scenario == "duplicate while awaiting" {
+				ticket, created, err := writer.Create(ctx, input)
+				if err != nil || created || ticket["id"] != id {
+					t.Fatalf("expected the awaiting ticket %s, got %v created=%t err=%v", id, ticket, created, err)
+				}
+				return
+			}
+			if scenario == "filters and statistics" {
+				checkClassification(1, 0, 0)
+				pending := ListFilter{UserID: input.UserID, ResolutionState: resolutionPending, Page: 1, Size: 10}
+				requireResolutionPage(t, repo, pending, 1, id)
+				pending.ResolutionState = "reopened"
+				requireResolutionPage(t, repo, pending, 0)
+			}
+			if _, err := writer.RespondResolution(ctx, id, input.UserID, "confirm", "proposal", "confirm", ""); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "filters and statistics" {
+				checkClassification(0, 1, 1)
+				requireResolutionPage(t, repo, ListFilter{UserID: input.UserID, ResolutionState: resolutionPending, Page: 1, Size: 10}, 0)
+				return
+			}
+			ticket, created, err := writer.Create(ctx, input)
+			if err != nil || !created || ticket["id"] == id {
+				t.Fatalf("expected a new ticket after confirmation of %s, got %v created=%t err=%v", id, ticket, created, err)
+			}
+		})
+	}
 }
