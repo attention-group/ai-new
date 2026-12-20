@@ -14,7 +14,7 @@ test('page send timeout releases controls and preserves uncertain question outsi
   const context = {
     input: {value:'尚未确认保存的问题', style:{}}, recovery, sendBtn:{}, token:'test',
     creatingConversation:false, loadingConversations:false, conversationID:'first', consultEdition:{value:''},
-    pendingChatTurns:new Map(), window:{crypto:{randomUUID:()=> 'request-1'}},
+    pendingChatTurns:new Map(), attemptFollowupScopes:new Map(), window:{crypto:{randomUUID:()=> 'request-1'}},
     chatTurnKey:(...parts)=>JSON.stringify(parts),
     chatPayload:(message, request_id)=>JSON.stringify({message,request_id}), canUseSession:()=>false,
     addUserMsg() {}, addAiContainer: () => ({replaceChildren(){}}), addTyping: () => ({style:{}}),

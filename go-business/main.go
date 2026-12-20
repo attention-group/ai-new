@@ -73,6 +73,9 @@ func main() {
 	mux.HandleFunc("POST /public/api/conversation/search", chat.handleHistorySearch)
 	mux.HandleFunc("GET /public/api/conversation/context", chat.handleHistoryContext)
 	mux.HandleFunc("GET /public/api/conversation/saved", chat.handleSavedHistoryCollection)
+	mux.HandleFunc("GET /public/api/conversation/attempts", chat.handleTroubleshootingList)
+	mux.HandleFunc("GET /public/api/conversation/{conversation_id}/answers/{message_id}/attempts", chat.handleTroubleshootingJournal)
+	mux.HandleFunc("PUT /public/api/conversation/{conversation_id}/answers/{message_id}/attempts", chat.handleTroubleshootingJournal)
 	for _, method := range []string{"GET", "PUT", "DELETE"} {
 		mux.HandleFunc(method+" /public/api/conversation/saved/{message_id}", chat.handleSavedHistoryItem)
 	}

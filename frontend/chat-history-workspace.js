@@ -6,7 +6,7 @@
   const roleLabel = role => roles[role] || '消息';
   const dateTime = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
 
-  function createChatHistoryWorkspace({dialog, request, openMessage, openSource, isActive, editionLabel}) {
+  function createChatHistoryWorkspace({dialog, request, openMessage, openSource, isActive, editionLabel, openAttempt}) {
     const doc = dialog.ownerDocument;
 
     function node(tag, options = {}, children = []) {
@@ -55,7 +55,15 @@
     dialog.setAttribute('aria-labelledby', heading.id);
     const searchTab = button('搜索历史', 'historySearchTab', () => chooseView('search'));
     const savedTab = button('已保存', 'historySavedTab', () => chooseView('saved'));
-    const tabs = node('nav', {className: 'history-tabs ticket-toolbar', label: '排查记录视图'}, [searchTab, savedTab]);
+    const attemptsTab = button('实际排查', 'historyAttemptsTab', () => chooseView('attempts'));
+    const tabs = node('nav', {className: 'history-tabs ticket-toolbar', label: '排查记录视图'}, [searchTab, savedTab, attemptsTab]);
+    attemptsTab.hidden = !openAttempt;
+    const listTabs = {search: searchTab, saved: savedTab, attempts: attemptsTab};
+    const emptyList = {
+      search: '没有匹配的历史消息。',
+      saved: '还没有收藏的消息。',
+      attempts: '还没有实际排查记录。可以在一条 AI 回答下记录试过的操作。',
+    };
 
     const searchForm = node('form', {id: 'historySearchForm', className: 'history-search ticket-toolbar', label: '搜索历史'});
     searchForm.setAttribute('role', 'search');
@@ -229,7 +237,7 @@
       clearListRetry();
       view = nextView;
       renderList();
-      if (view === 'saved' && !lists.saved) return loadList('saved');
+      if (view === 'attempts' || (view === 'saved' && !lists.saved)) return loadList(view);
     }
 
     function loadMore() {
@@ -240,13 +248,11 @@
     function renderList() {
       const page = lists[view];
       const searchView = view === 'search';
-      searchTab.setAttribute('aria-pressed', searchView);
-      savedTab.setAttribute('aria-pressed', !searchView);
+      for (const [key, tab] of Object.entries(listTabs)) tab.setAttribute('aria-pressed', key === view);
       searchForm.hidden = !searchView;
       more.hidden = !page?.cursor;
       list.replaceChildren(...(page?.items || []).map(resultRow));
-      listStatus.textContent = page?.items?.length || !page ? '' :
-        searchView ? '没有匹配的历史消息。' : '还没有保存的排查记录。';
+      listStatus.textContent = page?.items?.length || !page ? '' : emptyList[view];
     }
 
     async function loadList(targetView, filters, cursor) {
@@ -266,7 +272,7 @@
       if (focusRetry) list.focus();
       try {
         const search = targetView === 'search';
-        const path = api + (search ? '/search' : '/saved') +
+        const path = api + (search ? '/search' : targetView === 'attempts' ? '/attempts' : '/saved') +
           (!search && cursor ? '?' + new URLSearchParams({cursor}) : '');
         const options = {signal: controller.signal};
         if (search) {
@@ -304,6 +310,7 @@
     }
 
     function resultRow(item) {
+      if (view === 'attempts') return attemptRow(item);
       const title = node('strong', {className: 'history-result-title', text: item.conversation_title || '未命名会话'});
       const snippet = node('p', {className: 'history-excerpt', text: item.snippet || ''});
       const details = button('预览上下文', undefined, () => preview(item, details));
@@ -312,6 +319,37 @@
       if (item.note) row.append(node('p', {className: 'history-excerpt', text: '备注：' + item.note}));
       row.append(details);
       return row;
+    }
+
+    function attemptRow(item) {
+      const titleText = item.conversation_title || '未命名会话';
+      const title = node('strong', {className: 'history-result-title', text: titleText});
+      const meta = node('p', {className: 'history-meta', text: '排查记录更新于 '});
+      const time = displayDate(item.at);
+      if (time) meta.append(time);
+      if (item.edition_id) meta.append(' · ' + (editionLabel?.(item.edition_id) || '版本 ' + item.edition_id));
+      const snippet = node('p', {className: 'history-excerpt', text: item.snippet});
+      const count = node('p', {className: 'history-meta', text: [
+        item.total + ' 条操作',
+        item.failed ? item.failed + ' 条问题仍在' : '',
+        item.blocked ? item.blocked + ' 条无法执行' : '',
+        item.worked ? item.worked + ' 条已奏效' : '',
+      ].filter(Boolean).join(' · ')});
+      const last = node('p', {className: 'history-excerpt', text: '最后记录的操作：' + item.last_action});
+      const review = button('查看排查记录', undefined, () => {
+        if (!visible()) return;
+        close(false);
+        openAttempt(item);
+      });
+      review.setAttribute('aria-label', '查看 ' + titleText + ' 的排查记录');
+      const jumpToAnswer = button('返回原回答', undefined, () => {
+        if (!visible()) return;
+        close(false);
+        openMessage(item.conversation_id, item.message_id, item.conversation_title);
+      });
+      jumpToAnswer.setAttribute('aria-label', '返回 ' + titleText + ' 的原回答');
+      const actions = node('div', {className: 'history-actions ticket-toolbar'}, [review, jumpToAnswer]);
+      return node('li', {className: 'history-result'}, [title, meta, snippet, count, last, actions]);
     }
 
     function preview(item, fromButton) {
@@ -477,7 +515,7 @@
         return loadList('saved');
       }
       if (fromButton?.isConnected !== false && resultsPane.contains(fromButton)) fromButton.focus();
-      else (view === 'search' ? query : savedTab).focus();
+      else (view === 'search' ? query : listTabs[view]).focus();
     }
 
     function jumpToMessage() {

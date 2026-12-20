@@ -16,7 +16,7 @@ from backend.models.user import RefreshToken, RevokedToken
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD_REVISION = "d1178ec7c657"
-HEAD_REVISION = "1c2f5a8b90de"
+HEAD_REVISION = "ca41ba739e05"
 
 
 QUERY_INDEXES = {
@@ -317,12 +317,37 @@ def test_incompatible_schema_is_rejected_without_creating_business_tables(migrat
 def test_baseline_downgrade_is_refused_without_losing_data_or_version(migration_env):
     config, connection = migration_env
     _legacy_schema(connection)
-    command.upgrade(config, "head")
+    guarded_revision = "1c2f5a8b90de"
+    command.upgrade(config, guarded_revision)
     with pytest.raises(RuntimeError, match="不支持.*回退"):
         command.downgrade(config, "base")
-    assert _version(connection) == HEAD_REVISION
+    assert _version(connection) == guarded_revision
     assert connection.scalar(sa.text("SELECT COUNT(*) FROM tickets")) == 1
     assert sa.inspect(connection).has_table("chat_turn_requests")
+
+
+def test_troubleshooting_upgrade_preserves_answers_and_guards_journal_data(migration_env):
+    config, connection = migration_env
+    previous = "d63680ea814d"
+    command.upgrade(config, previous)
+    connection.exec_driver_sql(
+        "INSERT INTO messages (id, conversation_id, role, content, at) "
+        "VALUES ('answer', 'conversation', 'assistant', 'Check export permissions', 1)"
+    )
+    connection.commit()
+
+    command.upgrade(config, "head")
+    assert _version(connection) == HEAD_REVISION
+    assert connection.scalar(sa.text("SELECT content FROM messages WHERE id = 'answer'")) == "Check export permissions"
+    journal = sa.Table("troubleshooting_journals", sa.MetaData(), autoload_with=connection)
+    entries = [{"id": "a" * 32, "action": "Check export permissions", "outcome": "failed", "note": "E201"}]
+    connection.execute(journal.insert().values(message_id="answer", revision=1, entries=entries, entry_count=1, updated_at=2))
+    connection.commit()
+
+    with pytest.raises(RuntimeError, match="troubleshooting journals exist"):
+        command.downgrade(config, previous)
+    assert _version(connection) == HEAD_REVISION
+    assert connection.scalar(sa.select(journal.c.entries)) == entries
 
 
 def test_injected_connection_has_priority_and_remains_open(migration_env, monkeypatch):

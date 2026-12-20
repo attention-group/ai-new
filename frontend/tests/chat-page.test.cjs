@@ -11,8 +11,9 @@ const json = (data, status=200) => ({ok:status>=200&&status<300,status,json:asyn
 
 // 只实现实际脚本使用的 DOM 接口，不验证布局、HTML解析或真实时间。
 class Element {
-  constructor(tag='div') { this.tag=tag; this.children=[]; this.listeners={}; this.style={}; this.value=''; this.hidden=false; this.disabled=false; this.className=''; this.text=''; }
+  constructor(tag='div') { this.tag=tag; this.children=[]; this.listeners={}; this.style={}; this.dataset={}; this.value=''; this.hidden=false; this.disabled=false; this.className=''; this.text=''; }
   appendChild(child) { this.children.push(child); return child; }
+  append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children=children; this.text=''; }
   set textContent(value) { this.text=value; this.children=[]; }
   get textContent() { return this.text+this.children.map(x=>x.textContent).join(''); }
@@ -24,6 +25,12 @@ class Element {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   querySelectorAll(selector) {
+    if (selector === 'input' || selector === 'input:checked') {
+      return this.children.flatMap(child => [
+        ...(child.tag === 'input' && (selector === 'input' || child.checked) ? [child] : []),
+        ...child.querySelectorAll(selector),
+      ]);
+    }
     return this.children.flatMap(child=>[
       ...(selector.slice(1).split('.').every(name=>child.className.split(' ').includes(name))?[child]:[]), ...child.querySelectorAll(selector),
     ]);
@@ -37,6 +44,7 @@ class Element {
   focus() { this.focused=true; }
   scrollIntoView() {}
   select() { this.selected=true; }
+  setSelectionRange() {}
   showModal() { this.open=true; }
   close() { this.open=false; this.emit('close'); }
 }
@@ -70,7 +78,9 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
     addEventListener(){}, createElement:tag=>new Element(tag), createTextNode:text=>Object.assign(new Element('#text'), {textContent:text}),
     querySelector:selector=>selector==='.chat-scroll'?chatScroll:new Element(), querySelectorAll:()=>[]};
   elements.sourceContent.ownerDocument=document;
-  const context=vm.createContext({console, navigator, AbortController, TextDecoder, URL, clearTimeout(){}, window:browser, document,
+  elements.attemptJournal.ownerDocument=document;
+  elements.handoffAttempts.ownerDocument=document;
+  const context=vm.createContext({console, crypto:webcrypto, navigator, AbortController, TextDecoder, URL, clearTimeout(){}, window:browser, document,
     localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     AbortSignal:{timeout:budget=>{
       const signal={budget,throwIfAborted(){}};
@@ -94,7 +104,7 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
   });
   const scripts=[...html.matchAll(/<script(?: src="([^"]+)")?>([\s\S]*?)<\/script>/g)];
   assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),[
-    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js',
+    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js','/assets/troubleshooting-journal.js',
   ]);
   for (const [,src,inline] of scripts) {
     if (src === '/assets/chat-history-workspace.js') {
@@ -109,6 +119,58 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
 const reads = calls => calls.filter(x=>x.url.startsWith('/api/conversation?'));
 const contents = log => log.children.map(x=>x.querySelector('.bubble').textContent);
 const rows = Array.from({length:205},(_,i)=>({role:i%2?'assistant':'user',content:`saved-${i}`}));
+
+test('an uncertain attempt save keeps one record after a concurrent edit and preserves the consultation edition', async () => {
+  const journalPath = '/api/conversation/c1/answers/a1/attempts';
+  let journal = {revision:0, entries:[]};
+  let lost = false;
+  const {elements:e, calls} = page((url, options) => {
+    if (url === '/api/conversations') return json({conversations:[{id:'c1',title:'导出排查'}]});
+    if (url === '/api/my-products') return json({items:[
+      {product:'PostgreSQL', version:'18', edition_id:'p18', can_ask:true},
+      {product:'Redis', version:'8', edition_id:'r8', can_ask:true},
+    ]});
+    if (url === journalPath && options.method === 'PUT') {
+      const submitted = JSON.parse(options.body);
+      if (lost) return json({error_code:'troubleshooting_changed'}, 409);
+      journal = {revision:1, entries:submitted.entries};
+      lost = true;
+      throw Error('lost response');
+    }
+    if (url === journalPath) return json(journal);
+    return null;
+  }, [
+    {id:'q1', role:'user', content:'导出时报错'},
+    {id:'a1', role:'assistant', content:'核对写权限', question_message_id:'q1', edition_id:'p18'},
+  ]);
+  const find = (node, predicate) => predicate(node) ? node : node.children.map(child => find(child, predicate)).find(Boolean);
+  const element = id => find(e.attemptJournal, node => node.id === id);
+  await settle();
+  e.consultEdition.value = 'p18';
+  await e.chatLog.querySelector('.answer-attempts').emit('click');
+  await element('addAttempt').emit('click');
+  element('attemptAction').value = '检查目录权限';
+  element('attemptOutcome').value = 'failed';
+  element('attemptNote').value = '显示 E201';
+  await e.attemptJournal.querySelector('.attempt-editor').emit('submit');
+  assert.equal(element('retryAttempt').hidden, false);
+  journal = {revision:2, entries:[...journal.entries, {id:'2'.repeat(32), action:'其他设备补充', outcome:'blocked', note:''}]};
+  await element('retryAttempt').emit('click');
+  assert.match(element('attemptStatus').textContent, /已核对，排查记录已保存/);
+  assert.equal(e.attemptJournal.querySelectorAll('.attempt-row').length, 2);
+  const writes = calls.filter(call => call.url === journalPath && call.method === 'PUT');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].body, writes[1].body);
+
+  e.msgInput.value = '已有草稿';
+  await find(e.attemptJournal, node => node['aria-label'] === '带排查结果追问：检查目录权限').emit('click');
+  assert.match(e.msgInput.value, /已有草稿.*显示 E201/s);
+  e.msgInput.value = e.msgInput.value.replace('显示 E201', '复核后仍显示 E201');
+  e.consultEdition.value = 'r8';
+  await e.sendBtn.emit('click');
+  assert.match(e.connectionStatus.textContent, /其他咨询版本/);
+  assert.ok(calls.every(call => !['/api/chat', '/api/chat/stream'].includes(call.url)));
+});
 
 test('quick questions follow the authorized consultation product', async () => {
   const {elements:e,calls} = page(url => {
