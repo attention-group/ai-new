@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>AI 客服与工单助手</title>
   <link rel="stylesheet" href="/assets/knowledge-reader.css" />
+  <link rel="stylesheet" href="/assets/troubleshooting-journal.css" />
   <style>
     :root {
       --bg: #f3f5f9;
@@ -522,6 +523,9 @@
               <label id="handoffRecentLabel" hidden>
                 <input id="handoffIncludeRecent" type="checkbox"> 附上这一轮之前最多三条客户消息
               </label>
+              <fieldset class="attempt-share" id="handoffAttempts" hidden>
+                <legend class="attempt-share-legend">附上实际排查记录（可选）</legend>
+              </fieldset>
             </div>
             <div class="handoff-actions">
               <button id="confirmHandoff" type="button">确认转人工</button>
@@ -564,6 +568,7 @@
   </div>
 
   <dialog class="ticket-drawer history-workspace" id="historyWorkspace"></dialog>
+  <dialog class="ticket-drawer history-workspace" id="attemptJournal"></dialog>
 
   <dialog class="ticket-drawer" id="ticketDrawer" aria-labelledby="ticketDrawerTitle">
     <header class="drawer-head">
@@ -625,6 +630,7 @@
   <script src="/assets/chat-recovery.js"></script>
   <script src="/assets/knowledge-links.js"></script>
   <script src="/assets/chat-history-workspace.js"></script>
+  <script src="/assets/troubleshooting-journal.js"></script>
   <script>
     // ---- 登录守卫 ----
     const token = localStorage.getItem('token');
@@ -729,7 +735,7 @@
       const handoff = supportButton(suggestHandoff ? '建议转人工' : '转人工', 'answer-handoff');
       handoff.setAttribute('aria-controls', 'handoffPanel');
       handoff.addEventListener('click', () => showHandoff({question, messageID: message.id}, handoff));
-      const saveHistory = supportButton('保存排查', 'answer-save-history');
+      const saveHistory = supportButton('收藏回答', 'answer-save-history');
       const answerConversationID = conversationID;
       saveHistory.setAttribute('aria-haspopup', 'dialog');
       saveHistory.disabled = !canOpenHistoryWorkspace();
@@ -739,7 +745,19 @@
           conversation_id: answerConversationID || conversationID, message_id: message.id,
         });
       });
-      actions.replaceChildren(helpful, unhelpful, handoff, saveHistory);
+      const openAttempts = supportButton('记录排查结果', 'answer-attempts');
+      openAttempts.setAttribute('aria-haspopup', 'dialog');
+      openAttempts.setAttribute('aria-controls', 'attemptJournal');
+      openAttempts.disabled = !canOpenHistoryWorkspace();
+      openAttempts.addEventListener('click', () => {
+        if (!canOpenHistoryWorkspace() || conversationID !== answerConversationID) return;
+        const product = historyEditionLabels.get(message.edition_id);
+        const label = limitSupportText(question || '') + (product ? ' · ' + product : '');
+        troubleshootingJournal.open({
+          conversationID: answerConversationID, messageID: message.id, editionID: message.edition_id, question, label,
+        }, openAttempts);
+      });
+      actions.replaceChildren(helpful, unhelpful, handoff, saveHistory, openAttempts);
 
       const details = document.createElement('div');
       details.className = 'rating-details';
@@ -1522,10 +1540,12 @@
       for (const choice of conversationList.children) choice.disabled = handoffSending;
       createConversationButton.disabled = handoffSending || recovery.sending || loginRequired || creatingConversation || loadingConversations;
       openHandoffButton.disabled = recovery.sending || loginRequired || creatingConversation || loadingConversations;
-      if (activeHandoff) confirmHandoff.disabled = openHandoffButton.disabled || activeHandoff.sending;
+      if (activeHandoff) {
+        confirmHandoff.disabled = openHandoffButton.disabled || activeHandoff.sending || troubleshootingShare.loading();
+      }
       openHistoryWorkspaceButton.disabled = !canOpenHistoryWorkspace();
-      for (const button of log.querySelectorAll('.answer-save-history')) {
-        button.disabled = openHistoryWorkspaceButton.disabled;
+      for (const selector of ['.answer-save-history', '.answer-attempts']) {
+        for (const button of log.querySelectorAll(selector)) button.disabled = openHistoryWorkspaceButton.disabled;
       }
       syncBtn.disabled = busy || loginRequired;
       document.getElementById('cancelHistory').hidden = !recovery.syncing;
@@ -1535,6 +1555,8 @@
       if (loginRequired) return;
       loginRequired = true;
       historyWorkspace.close();
+      troubleshootingJournal.close();
+      troubleshootingShare.close();
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       if (activeTicket) {
         ticketMessageStatus.textContent = ticketDrafts.get(activeTicket.id)?.value.trim()
@@ -1628,6 +1650,7 @@
       handoffRecentLabel.hidden = !messageID;
       handoffIncludeRecent.checked = Boolean(messageID);
       handoffIncludeRecent.disabled = !messageID;
+      troubleshootingShare.open({conversationID, messageID});
       handoffContext.textContent = messageID
         ? '工单会附上对应的 AI 回答和参考资料。客服通过工单回复。'
         : '客服将通过工单回复，你可以在当前会话查看处理进度。';
@@ -1636,7 +1659,8 @@
       handoffPanel.hidden = false;
       openHandoffButton.setAttribute('aria-expanded', 'true');
       confirmHandoff.hidden = false;
-      confirmHandoff.disabled = false;
+      confirmHandoff.disabled = troubleshootingShare.loading();
+      confirmHandoff.textContent = '确认转人工';
       closeHandoffButton.textContent = '取消';
       closeHandoffButton.disabled = false;
       handoffDescription.focus();
@@ -1645,6 +1669,7 @@
     function closeHandoff(restoreFocus) {
       const opener = activeHandoff?.opener;
       activeHandoff = null;
+      troubleshootingShare.close();
       handoffPanel.hidden = true;
       openHandoffButton.setAttribute('aria-expanded', 'false');
       if (restoreFocus && opener) opener.focus();
@@ -1658,14 +1683,16 @@
     confirmHandoff.addEventListener('click', async () => {
       const handoff = activeHandoff;
       if (!handoff || handoff.sending || confirmHandoff.disabled || !canUseSession()) return;
-      const description = handoffDescription.value.trim();
+      const description = handoff.pending?.description ?? handoffDescription.value.trim();
       if (!description || [...description].length > 500) {
         handoffStatus.textContent = '请填写 1 至 500 字的问题描述。';
         handoffDescription.focus();
         return;
       }
-      const includeRecent = handoff.messageID && handoffIncludeRecent.checked;
+      const includeRecent = handoff.pending?.includeRecent ?? Boolean(handoff.messageID && handoffIncludeRecent.checked);
+      const troubleshooting = handoff.pending ? handoff.pending.troubleshooting : troubleshootingShare.selection();
       handoff.sending = true;
+      troubleshootingShare.setDisabled(true);
       handoffIncludeRecent.disabled = true;
       confirmHandoff.disabled = closeHandoffButton.disabled = handoffDescription.disabled = true;
       handoffStatus.textContent = '正在提交工单…';
@@ -1684,10 +1711,12 @@
           }
         }
         handoff.conversationID ||= conversationID;
+        handoff.pending = {description, includeRecent, troubleshooting};
         const {ticket, created} = await ticketRequestJSON('/api/chat/handoff', {
           conversation_id: handoff.conversationID,
           ...(handoff.messageID ? {message_id: handoff.messageID} : {}),
           ...(includeRecent ? {include_recent_context: true} : {}),
+          ...(troubleshooting ? {troubleshooting} : {}),
           description,
         });
         if (!canUseSession() || activeHandoff !== handoff) return;
@@ -1701,15 +1730,28 @@
         ticketScope = handoff.conversationID;
         showTicketDetail(ticket.id, handoff.opener);
         refreshConversationTickets();
-      } catch {
+      } catch (error) {
         if (activeHandoff === handoff) {
-          handoffStatus.textContent = loginRequired ? '请重新登录后提交。' : '未能确认工单提交结果，请重试。';
+          if (error.code === 'troubleshooting_changed') {
+            handoff.pending = null;
+            handoffStatus.textContent = '排查记录已更新，请重新勾选，再提交工单。';
+            troubleshootingShare.reloadChanged();
+          } else if (error.status === 404 || error.status === 422) {
+            handoff.pending = null;
+            handoffStatus.textContent = error.message;
+          } else {
+            handoffStatus.textContent = loginRequired ? '请重新登录后提交。' : '未能确认工单提交结果，请重试。';
+          }
         }
       } finally {
         if (activeHandoff === handoff) {
           handoff.sending = false;
-          handoffIncludeRecent.disabled = !handoff.messageID;
-          closeHandoffButton.disabled = handoffDescription.disabled = false;
+          const pending = Boolean(handoff.pending);
+          handoffIncludeRecent.disabled = !handoff.messageID || pending;
+          troubleshootingShare.setDisabled(pending);
+          closeHandoffButton.disabled = false;
+          handoffDescription.disabled = pending;
+          confirmHandoff.textContent = pending ? '重试核对工单' : '确认转人工';
         }
         updateControls(recovery.sending || recovery.syncing);
       }
@@ -2021,15 +2063,66 @@
     });
     const openHistoryWorkspaceButton = document.getElementById('openHistoryWorkspace');
     const isHistorySessionActive = () => canUseSession() && localStorage.getItem('token') === token;
+    const attemptFollowupScopes = new Map();
+    function prepareAttemptFollowup(scope, text, closeJournal) {
+      if (!isHistorySessionActive() || sendBtn.disabled || recovery.uncertain) {
+        return '请先处理当前消息，再添加排查结果。';
+      }
+      if (scope.conversationID !== conversationID) return '请先返回原回答，再带上这条结果追问。';
+      if (!scope.editionID) return '这条回答没有保存咨询版本。请确认版本后，在原会话手动补充排查结果。';
+      if (!consultationProducts.has(scope.editionID)) return '原咨询版本当前不可提问。你仍可查看记录或转人工。';
+      const editionLabel = historyEditionLabels.get(scope.editionID) || scope.editionID;
+      if (consultEdition.value !== scope.editionID) {
+        return '请先把咨询版本切换为 ' + editionLabel + '，再带结果追问。';
+      }
+      const current = input.value;
+      const guard = attemptFollowupScopes.get(conversationID);
+      if (guard && current.split('\n').includes(guard.marker) && guard.editionID !== scope.editionID) {
+        return '草稿已有另一个版本的排查结果。请先检查并编辑草稿。';
+      }
+      const marker = '排查版本：' + editionLabel;
+      const block = marker + '\n' + text;
+      const next = current.includes(block) ? current : [current.trimEnd(), block].filter(Boolean).join('\n\n');
+      if ([...next].length > 10000) return '现有草稿较长，请缩短草稿后再添加这条排查结果。';
+      attemptFollowupScopes.set(conversationID, {editionID: scope.editionID, marker});
+      input.value = next;
+      closeJournal();
+      autoResize();
+      input.focus();
+      input.setSelectionRange(next.length, next.length);
+      showStatus('已放入追问草稿。确认内容后即可发送。');
+      return '';
+    }
+
+    async function historySessionRequest(path, options) {
+      if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+      const data = await sessionRequestJSON(path, options);
+      if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+      return data;
+    }
+    const troubleshootingJournal = createTroubleshootingJournal({
+      dialog: document.getElementById('attemptJournal'),
+      request: historySessionRequest,
+      isActive: isHistorySessionActive,
+      prepareFollowup: prepareAttemptFollowup,
+    });
+    const troubleshootingShare = createTroubleshootingShare({
+      container: document.getElementById('handoffAttempts'),
+      request: historySessionRequest,
+      isActive: isHistorySessionActive,
+      onLoadingChange: () => updateControls(recovery.sending || recovery.syncing),
+    });
     const historyWorkspace = createChatHistoryWorkspace({
       dialog: document.getElementById('historyWorkspace'),
-      request: async (path, options) => {
-        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
-        const data = await sessionRequestJSON(path, options);
-        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
-        return data;
-      },
+      request: historySessionRequest,
       openMessage: openHistoryMessage,
+      openAttempt: item => troubleshootingJournal.open({
+        conversationID: item.conversation_id,
+        messageID: item.message_id,
+        editionID: item.edition_id,
+        question: item.snippet_is_question ? item.snippet : '',
+        label: item.snippet,
+      }, openHistoryWorkspaceButton),
       openSource: showSource,
       editionLabel: id => historyEditionLabels.get(id),
       isActive: isHistorySessionActive,
@@ -2043,6 +2136,7 @@
     window.addEventListener('pagehide', () => {
       pageActive = false;
       historyWorkspace.close();
+      troubleshootingJournal.close();
       clearTimeout(ticketPoll);
       recovery.cancelSync();
     });
@@ -2143,7 +2237,7 @@
             if (typeof payload.reply === 'string') reply = payload.reply;
             if (!reply) throw new Error('stream empty');
             return {reply, sources, trace: payload.trace || [], suggest: Boolean(payload.suggest_ticket),
-              messageID: payload.message_id, savedConversationID: payload.conversation_id};
+              messageID: payload.message_id, savedConversationID: payload.conversation_id, answerEditionID: payload.edition_id};
           } else if (event === 'error') {
             throw new Error(payload.message || 'stream error');
           }
@@ -2157,6 +2251,15 @@
       const text = retry ? retry.text : input.value.trim();
       if (!text || creatingConversation || loadingConversations || (retry && retry.conversationID !== conversationID)) return;
       const editionID = consultEdition.value;
+      const followup = attemptFollowupScopes.get(conversationID);
+      if (!retry && followup) {
+        const matching = text.split('\n').includes(followup.marker);
+        if (matching && editionID !== followup.editionID) {
+          showStatus('草稿包含其他咨询版本的排查结果。请切回原版本，或移除草稿中对应结果。');
+          return;
+        }
+        if (!matching) attemptFollowupScopes.delete(conversationID);
+      }
       const key = retry?.key || chatTurnKey(conversationID, editionID, text);
       const previous = pendingChatTurns.get(key);
       if (retry && previous !== retry) return;
@@ -2189,6 +2292,7 @@
       let rejected = false;
       let messageID;
       let savedConversationID;
+      let answerEditionID;
       try {
         // 只有明确不支持流式时才走普通接口。断线后的保存状态需要通过历史确认。
         const streamed = await supportsStream() ? await streamChat(attempt.payload, typing) : null;
@@ -2200,6 +2304,7 @@
           trace = streamed.trace;
           messageID = streamed.messageID;
           savedConversationID = streamed.savedConversationID;
+          answerEditionID = streamed.answerEditionID;
         } else {
           const res = await fetch('/api/chat', { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: attempt.payload });
           if (res.status === 401) requireRelogin('登录已失效，请重新登录。');
@@ -2213,6 +2318,7 @@
           trace = data.trace || [];
           messageID = data.message_id;
           savedConversationID = data.conversation_id;
+          answerEditionID = data.edition_id;
         }
         pendingChatTurns.delete(key);
         if (attempt.retained) {
@@ -2260,7 +2366,7 @@
         refreshConversationTickets();
       }
       if (!rejected) latestSupportQuestion = {question: text, messageID};
-      if (messageID) addAnswerFeedback(body, {id: messageID}, text, suggest);
+      if (messageID) addAnswerFeedback(body, {id: messageID, edition_id: answerEditionID}, text, suggest);
 
       if (suggest && !messageID) {
         if (!conversationID && !uncertain) {

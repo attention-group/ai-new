@@ -1,6 +1,7 @@
 package tickets
 
 import (
+	"aibusiness/internal/attempts"
 	"aibusiness/internal/db"
 	"context"
 	"crypto/sha256"
@@ -19,6 +20,7 @@ type HandoffInput struct {
 	UserName             string
 	Description          string
 	IncludeRecentContext bool
+	Troubleshooting      *attempts.Share
 }
 
 type handoffTurn struct {
@@ -29,6 +31,7 @@ type handoffTurn struct {
 	sources                 string
 	suggested               string
 	previousCustomerReports []string
+	attempts                []attempts.Attempt
 }
 
 // CreateHandoff links one confirmed request to one ticket, even across client retries.
@@ -78,6 +81,12 @@ func (w *Writer) CreateHandoff(ctx context.Context, input HandoffInput) (map[str
 	}
 	if input.IncludeRecentContext && turn.messageID != "" {
 		turn.previousCustomerReports, err = readRecentCustomerReports(ctx, tx, conversationID, turn.questionID)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if input.Troubleshooting != nil {
+		turn.attempts, err = attempts.Snapshot(ctx, tx, turn.messageID, *input.Troubleshooting)
 		if err != nil {
 			return nil, false, err
 		}
@@ -216,6 +225,9 @@ func (t handoffTurn) evidence(description string) string {
 		if report != "" && report != description && report != t.question {
 			parts = append(parts, "客户此前陈述："+truncateHandoff(report, 500))
 		}
+	}
+	if len(t.attempts) > 0 {
+		parts = append(parts, "客户选填的实际排查记录：\n"+attempts.Evidence(t.attempts))
 	}
 	if t.answer != "" {
 		parts = append(parts, "AI 原回答："+truncateHandoff(t.answer, 2500))

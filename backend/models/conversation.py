@@ -75,6 +75,18 @@ class ConversationSavedMessage(Base):
     saved_at: Mapped[float] = mapped_column(DB_TIMESTAMP, nullable=False)
 
 
+class TroubleshootingJournal(Base):
+    __tablename__ = "troubleshooting_journals"
+
+    message_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(nullable=False)
+    entries: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    entry_count: Mapped[int] = mapped_column(nullable=False)
+    updated_at: Mapped[float] = mapped_column(DB_TIMESTAMP, nullable=False)
+
+
 class TriedStep(Base):
     __tablename__ = "tried_steps"
 
