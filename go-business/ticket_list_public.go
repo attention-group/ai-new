@@ -35,6 +35,13 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 			}
 			filter.AwaitingReply = true
 		}
+		if q.Has("resolution_state") {
+			filter.ResolutionState = q.Get("resolution_state")
+			if filter.ResolutionState != "awaiting_confirmation" && filter.ResolutionState != "reopened" || filter.AwaitingReply {
+				writeSessionError(w, 422, "TICKET_INVALID_RESOLUTION_FILTER", "请选择一个方案状态筛选")
+				return
+			}
+		}
 		if q.Has("conversation_id") {
 			filter.ConversationID = q.Get("conversation_id")
 			if filter.ConversationID == "" || len(filter.ConversationID) > 64 {
@@ -103,9 +110,18 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 			return
 		}
 		pages := (total + filter.Size - 1) / filter.Size
+		order := filter.Direction
 		var conditions []string
 		if filter.AwaitingReply {
 			conditions = append(conditions, "待客服回复")
+		}
+		switch filter.ResolutionState {
+		case "awaiting_confirmation":
+			conditions = append(conditions, "待客户确认方案")
+			order = "resolution_proposed_asc"
+		case "reopened":
+			conditions = append(conditions, "方案未解决")
+			order = "resolution_reopened_desc"
 		}
 		var effectiveKeyword any
 		if len(filter.Statuses) > 0 {
@@ -125,7 +141,7 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"tickets": items, "total": total, "page": filter.Page, "page_size": filter.Size,
-			"pages": pages, "has_more": filter.Page < pages, "order": filter.Direction,
+			"pages": pages, "has_more": filter.Page < pages, "order": order,
 			"statuses": filter.Statuses, "keyword": effectiveKeyword, "message": message,
 		})
 	}

@@ -46,6 +46,8 @@ func publicCustomerTicketMessage(conn *sql.DB) http.HandlerFunc {
 		}
 		err := ticketWriter.CustomerReply(r.Context(), id, user.ID, requestID, content, reopen != nil && *reopen)
 		switch {
+		case errors.Is(err, tickets.ErrCustomerResolutionRequired):
+			writeSessionError(w, http.StatusConflict, "TICKET_RESOLUTION_REQUIRED", err.Error())
 		case errors.Is(err, tickets.ErrCustomerReopenState):
 			writeSessionError(w, http.StatusConflict, "TICKET_REOPEN_STATE", err.Error())
 		case errors.Is(err, tickets.ErrCustomerReplyClosed):

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {webcrypto} = require('node:crypto');
 
 const root = path.join(__dirname, '..');
 const base = '/api/knowledge/support';
@@ -64,7 +65,7 @@ function page({role = 'admin', handle = () => null} = {}) {
   const location = {};
   const context = vm.createContext({
     console, URLSearchParams, AbortSignal,
-    window: {location, confirm: () => true},
+    window: {location, crypto: webcrypto, confirm: () => true},
     localStorage: {getItem: k => k === 'token' ? 'test-token' : null, removeItem() {}},
     document: {getElementById: id => elements[id] || null, createElement: tag => new Element(tag)},
     fetch: async (url, options) => {
@@ -345,6 +346,285 @@ test('staff can request the waiting queue from page one and read waiting time', 
   assert.equal(url.searchParams.get('status'), 'open');
   assert.equal(url.searchParams.get('page'), '1');
   assert.match(e.ticketList.textContent, /等待 10 分钟/);
+});
+
+test('resolution queues clear the reply-only filter and bind distinct filters, pagination and feedback', async () => {
+  const ticket = {id:'T001', status:'in_progress', description:'导出失败', user_name:'客户', created_at:1};
+  const {elements:e, calls} = page({handle(url) {
+    if (!url.startsWith('/api/tickets?')) return null;
+    const filters = new URLSearchParams(url.split('?')[1]);
+    const page = Number(filters.get('page'));
+    const state = filters.get('resolution_state');
+    return json({tickets:[{...ticket,
+      resolution:state ? {state, decision_note:state === 'reopened' ? '仍无法导出 <PDF>' : ''} : null}],
+      page, total:24, pages:2, has_more:page === 1});
+  }});
+  const selectedFilters = () => new URLSearchParams(calls.filter(call => call.url.startsWith('/api/tickets?')).at(-1).url.split('?')[1]);
+  await settle();
+  e.queueAwaiting.checked = true;
+  await e.queueAwaiting.emit('change');
+  e.queueStatus.value = 'resolution:awaiting_confirmation';
+  await e.queueStatus.emit('change');
+  assert.equal(e.queueAwaiting.checked, false);
+  assert.equal(e.queueAwaiting.disabled, true);
+  assert.equal(e.queueOrder.hidden, true);
+  assert.equal(selectedFilters().get('resolution_state'), 'awaiting_confirmation');
+  assert.equal(selectedFilters().has('awaiting_reply'), false);
+  assert.equal(selectedFilters().has('status'), false);
+  assert.equal(selectedFilters().has('order'), false);
+  assert.match(e.ticketList.textContent, /等待客户确认/);
+  await e.queueNext.emit('click');
+  assert.equal(selectedFilters().get('resolution_state'), 'awaiting_confirmation');
+  assert.equal(selectedFilters().get('page'), '2');
+  e.queueStatus.value = 'resolution:reopened';
+  await e.queueStatus.emit('change');
+  assert.equal(selectedFilters().get('resolution_state'), 'reopened');
+  assert.equal(selectedFilters().get('page'), '1');
+  assert.match(e.ticketList.textContent, /客户已重新打开/);
+  assert.match(e.ticketList.textContent, /仍无法导出 &lt;PDF&gt;/);
+  e.queueStatus.value = 'in_progress';
+  await e.queueStatus.emit('change');
+  assert.equal(e.queueAwaiting.disabled, false);
+  assert.equal(e.queueOrder.hidden, false);
+  assert.equal(selectedFilters().get('status'), 'in_progress');
+  assert.equal(selectedFilters().has('resolution_state'), false);
+  assert.equal(selectedFilters().has('awaiting_reply'), false);
+});
+
+test('a late response from the previous resolution queue leaves the active queue intact', async () => {
+  let release;
+  const ticket = {id:'T001', status:'open', description:'客户重新打开', created_at:1};
+  const {elements:e} = page({handle(url) {
+    if (!url.startsWith('/api/tickets?')) return null;
+    const state = new URLSearchParams(url.split('?')[1]).get('resolution_state');
+    if (state === 'awaiting_confirmation') return new Promise(resolve => { release = resolve; });
+    if (state === 'reopened') return json({tickets:[ticket], page:1, total:1, pages:1});
+  }});
+  await settle();
+  e.queueStatus.value = 'resolution:awaiting_confirmation';
+  const earlier = e.queueStatus.emit('change');
+  await settle();
+  e.queueStatus.value = 'resolution:reopened';
+  await e.queueStatus.emit('change');
+  release(json({detail:'旧队列读取失败'}, 503));
+  await earlier;
+  assert.match(e.ticketList.textContent, /客户重新打开/);
+  assert.equal(e.adminStatus.textContent, '');
+});
+
+const resolutionTicket = {id:'T001', status:'in_progress', description:'导出失败', user_name:'客户', created_at:1};
+const resolutionPath = '/api/tickets/T001/resolution';
+const resolutionWrites = calls => calls.filter(call => call.url === resolutionPath).map(call => JSON.parse(call.body));
+
+async function enterResolution(elements, summary, verification = '重新导出文件') {
+  await elements.resolutionOpen.emit('click');
+  elements.resolutionSummary.value = summary;
+  elements.resolutionVerification.value = verification;
+  await elements.resolutionSummary.emit('input');
+  await elements.resolutionVerification.emit('input');
+}
+
+test('staff send a Unicode-bounded resolution and wait for the customer before drafting knowledge', async () => {
+  let ticket = {...resolutionTicket, resolution_revision:'first'};
+  const {elements:e, calls} = page({handle(url, options) {
+    if (url === '/api/tickets/T001') return json({ticket});
+    if (url === resolutionPath) {
+      const {summary, verification} = JSON.parse(options.body);
+      ticket = {...ticket, status:'in_progress', resolution_revision:'second',
+        resolution:{id:'R1', summary, verification, replier:'客服', at:2, state:'awaiting_confirmation'}};
+      return json({ticket});
+    }
+  }});
+  await settle();
+  assert.equal(e.resolveBtn, undefined);
+  assert.equal(resolutionWrites(calls).length, 0);
+  await enterResolution(e, ' ');
+  assert.equal(e.resolutionSubmit.disabled, true);
+  e.resolutionSummary.value = '😀'.repeat(1001);
+  await e.resolutionSummary.emit('input');
+  assert.equal(e.resolutionSubmit.disabled, true);
+  e.resolutionSummary.value = '😀'.repeat(999) + '<';
+  await e.resolutionSummary.emit('input');
+  e.resolutionVerification.value = '🚀'.repeat(1001);
+  await e.resolutionVerification.emit('input');
+  assert.equal(e.resolutionSubmit.disabled, true);
+  e.resolutionVerification.value = ' 核对 <PDF> ';
+  await e.resolutionVerification.emit('input');
+  assert.equal(e.resolutionSubmit.disabled, false);
+  assert.equal(resolutionWrites(calls).length, 0);
+  await e.resolutionForm.emit('submit');
+  const [data] = resolutionWrites(calls);
+  assert.match(data.request_id, /^[\w-]+$/);
+  assert.deepEqual(data, {request_id:data.request_id, revision:'first', summary:'😀'.repeat(999) + '<', verification:'核对 <PDF>'});
+  assert.match(e.detailPane.textContent, /等待客户确认/);
+  assert.match(e.detailPane.textContent, /核对 &lt;PDF&gt;/);
+  assert.doesNotMatch(e.detailPane.textContent, /id="draftTicketBtn"|id="resolutionOpen"/);
+});
+
+test('a resolution conflict refreshes customer context and requires explicit review without losing the draft', async () => {
+  let ticket = {...resolutionTicket, resolution_revision:'first'};
+  let attempts = 0;
+  const {elements:e, calls} = page({handle(url, options) {
+    if (url === '/api/tickets/T001') return json({ticket});
+    if (url === resolutionPath && ++attempts === 1) {
+      ticket = {...ticket, resolution_revision:'new-message',
+        replies:[{source:'customer', content:'新问题出现在 PDF 导出', replier:'客户', at:2}]};
+      return json({detail:{code:'resolution_stale'}}, 409);
+    }
+    if (url === resolutionPath) {
+      const {summary, verification} = JSON.parse(options.body);
+      return json({ticket:{...ticket, status:'in_progress', resolution_revision:'sent',
+        resolution:{id:'R1', summary, verification, replier:'客服', at:3, state:'awaiting_confirmation'}}});
+    }
+  }});
+  await settle();
+  await enterResolution(e, '草稿里的处理说明', '核对设置');
+  await e.resolutionForm.emit('submit');
+  assert.match(e.detailPane.textContent, /最近客户留言.*新问题出现在 PDF 导出/s);
+  assert.equal(e.resolutionSummary.value, '草稿里的处理说明');
+  assert.equal(e.resolutionVerification.value, '核对设置');
+  assert.equal(e.resolutionSubmit.disabled, true);
+  await e.resolutionForm.emit('submit');
+  assert.equal(resolutionWrites(calls).length, 1);
+  await e.resolutionReviewed.emit('click');
+  assert.equal(resolutionWrites(calls).length, 1);
+  assert.equal(e.resolutionSubmit.disabled, false);
+  await e.resolutionForm.emit('submit');
+  const [first, retry] = resolutionWrites(calls);
+  assert.notEqual(retry.request_id, first.request_id);
+  assert.equal(retry.revision, 'new-message');
+  assert.equal(retry.summary, first.summary);
+  assert.equal(retry.verification, first.verification);
+  assert.equal(e.resolutionForm, undefined);
+});
+
+test('an uncertain resolution keeps the exact request through refresh and ticket switches', async () => {
+  let ticket = {...resolutionTicket, resolution_revision:'first'};
+  const other = {...resolutionTicket, id:'T002', resolution_revision:'other'};
+  let attempts = 0;
+  const {elements:e, calls} = page({handle(url) {
+    if (url.startsWith('/api/tickets?')) return json({tickets:[ticket,other],total:2,page:1,pages:1});
+    if (url === '/api/tickets/T001') return json({ticket});
+    if (url === '/api/tickets/T002') return json({ticket:other});
+    if (url === resolutionPath && ++attempts === 1) {
+      ticket = {...ticket, status:'in_progress', resolution_revision:'second',
+        resolution:{id:'R1', summary:'已恢复导出', verification:'', replier:'客服', at:2, state:'awaiting_confirmation'}};
+      throw new TypeError('连接中断');
+    }
+    if (url === resolutionPath) return json({ticket});
+  }});
+  await settle();
+  await enterResolution(e, '已恢复导出', '');
+  await e.resolutionForm.emit('submit');
+  assert.match(e.resolutionStatus.textContent, /重试/);
+  await e.refreshBtn.emit('click');
+  await e.ticketList.all('button')[1].emit('click');
+  assert.equal(e.resolutionForm, undefined);
+  await e.ticketList.all('button')[0].emit('click');
+  assert.equal(e.resolutionSummary.value, '已恢复导出');
+  assert.equal(e.resolutionSummary.readOnly, true);
+  assert.equal(resolutionWrites(calls).length, 1);
+  await e.resolutionForm.emit('submit');
+  const [first, retry] = resolutionWrites(calls);
+  assert.deepEqual(retry, first);
+  assert.equal(e.resolutionForm, undefined);
+  assert.match(e.detailPane.textContent, /等待客户确认/);
+  assert.doesNotMatch(e.detailPane.textContent, /id="draftTicketBtn"/);
+});
+
+test('a detail refresh preserves an unsent draft and requires review if the customer changes the ticket', async () => {
+  let ticket = {...resolutionTicket, resolution_revision:'first'};
+  const {elements:e, calls} = page({handle(url) {
+    if (url === '/api/tickets/T001') return json({ticket});
+  }});
+  await settle();
+  await enterResolution(e, '还在编辑', '待核对');
+  ticket = {...ticket, resolution_revision:'changed', replies:[{source:'customer', content:'又失败了', at:2}]};
+  await e.refreshBtn.emit('click');
+  assert.equal(e.resolutionSummary.value, '还在编辑');
+  assert.equal(e.resolutionVerification.value, '待核对');
+  assert.equal(e.resolutionSubmit.disabled, true);
+  assert.equal(e.resolutionReviewed.hidden, false);
+  assert.match(e.detailPane.textContent, /又失败了/);
+  assert.equal(resolutionWrites(calls).length, 0);
+});
+
+test('a conflict requires a successful detail refresh and does not offer review after a failed refresh', async () => {
+  let unavailable = false;
+  const {elements:e, calls} = page({handle(url) {
+    if (url === '/api/tickets/T001') {
+      if (unavailable) return json({detail:'网络异常'}, 503);
+      return json({ticket:{...resolutionTicket, resolution_revision:'first'}});
+    }
+    if (url === resolutionPath) {
+      unavailable = true;
+      return json({detail:'状态冲突'}, 409);
+    }
+  }});
+  await settle();
+  await enterResolution(e, '内容仍可编辑');
+  await e.resolutionForm.emit('submit');
+  assert.equal(e.resolutionSummary.value, '内容仍可编辑');
+  assert.equal(e.resolutionReload.hidden, false);
+  assert.equal(e.resolutionReviewed.hidden, true);
+  assert.equal(e.resolutionSubmit.disabled, true);
+  unavailable = false;
+  await e.resolutionReload.emit('click');
+  assert.equal(e.resolutionReviewed.hidden, false);
+  assert.equal(e.resolutionSubmit.disabled, true);
+  assert.equal(resolutionWrites(calls).length, 1);
+});
+
+test('staff can open a knowledge draft after customer confirmation, with customer decisions visible', async () => {
+  const resolution = {id:'R1', summary:'已修复导出', verification:'重试导出', replier:'客服', at:2};
+  let ticket = {...resolutionTicket, status:'closed', resolution_revision:'closed',
+    resolution:{...resolution, state:'confirmed'}};
+  const {elements:e} = page({handle(url) {
+    if (url === '/api/tickets/T001') return json({ticket});
+  }});
+  await settle();
+  assert.match(e.detailPane.textContent, /客户已确认解决/);
+  assert.ok(e.draftTicketBtn);
+  ticket = {...ticket, status:'open', resolution_revision:'reopened', resolution:{...resolution, state:'reopened'}};
+  await e.refreshBtn.emit('click');
+  assert.match(e.detailPane.textContent, /客户已重新打开/);
+  assert.ok(e.resolutionOpen);
+  assert.equal(e.draftTicketBtn, undefined);
+  ticket = {...ticket, status:'closed', resolution_revision:'manually-closed', resolution:{...resolution, state:'closed'}};
+  await e.refreshBtn.emit('click');
+  assert.match(e.detailPane.textContent, /工单已关闭/);
+  assert.equal(e.draftTicketBtn, undefined);
+});
+
+test('staff can expand prior resolutions in order and read escaped customer feedback', async () => {
+  const latest = {id:'R3', summary:'当前方案', verification:'核对文件', replier:'客服', at:3, state:'reopened',
+    decision_note:'最新反馈 <PDF>'};
+  const previous = {id:'R2', summary:'旧方案 <CSV>', verification:'先检查权限', replier:'客服甲', at:2, state:'reopened',
+    decision_note:'旧反馈 <权限>'};
+  const original = {id:'R1', summary:'初次方案', replier:'客服乙', at:1, state:'reopened'};
+  const {elements:e} = page({handle(url) {
+    if (url === '/api/tickets/T001') return json({ticket:{...resolutionTicket, resolution:latest,
+      resolution_history:[previous, original], resolution_revision:'history'}});
+  }});
+  await settle();
+  assert.ok(e.resolutionHistory);
+  assert.match(e.detailPane.textContent, /历史处理结果（2）/);
+  assert.equal(e.detailPane.textContent.match(/当前方案/g).length, 1);
+  assert.match(e.detailPane.textContent, /最新反馈 &lt;PDF&gt;/);
+  assert.match(e.detailPane.textContent, /客服甲.*旧方案 &lt;CSV&gt;.*先检查权限.*旧反馈 &lt;权限&gt;.*客服乙.*初次方案/s);
+});
+
+test('an expired staff session redirects during resolution submission without retrying', async () => {
+  const {elements:e, calls, location} = page({handle(url) {
+    if (url === '/api/tickets/T001') return json({ticket:{...resolutionTicket, resolution_revision:'first'}});
+    if (url === resolutionPath) return json({detail:'请登录'}, 401);
+  }});
+  await settle();
+  await enterResolution(e, '处理完成');
+  await e.resolutionForm.emit('submit');
+  assert.equal(location.href, '/login');
+  assert.equal(e.resolutionSubmit.disabled, true);
+  assert.equal(resolutionWrites(calls).length, 1);
 });
 
 test('staff see the linked edition after opening and updating a ticket', async () => {

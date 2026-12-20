@@ -245,6 +245,18 @@
     .ticket-thread-title { margin: 16px 0 8px; font-size: 14px; }
     .ticket-replies { display: grid; gap: 8px; margin-bottom: 12px; }
     .ticket-reply { width: fit-content; max-width: 88%; border: 1px solid #dce9e2; background: white; padding: 9px 11px; border-radius: 11px; font-size: 14px; }
+    .ticket-resolution { display: grid; gap: 10px; margin: 14px 0; padding: 13px; background: white; border: 1px solid var(--border); border-radius: 12px; }
+    .ticket-resolution h4 { font-size: 15px; }
+    .ticket-resolution [hidden] { display: none; }
+    .ticket-resolution-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .ticket-resolution-form { display: grid; gap: 8px; }
+    .ticket-resolution-summary, .ticket-resolution-verification { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
+    .ticket-resolution-history { border-top: 1px solid var(--border); padding-top: 10px; }
+    .ticket-resolution-history summary { cursor: pointer; }
+    .ticket-resolution-history-list { list-style: none; margin: 10px 0 0; }
+    .ticket-resolution-history-item { display: grid; gap: 5px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+    .ticket-resolution-history-item time { font-size: 12px; color: var(--muted); }
+    .ticket-resolution-note { width: 100%; min-height: 72px; padding: 8px; resize: vertical; border: 1px solid var(--border); border-radius: 8px; font: inherit; }
     .ticket-reply.customer { justify-self: end; background: #e5f3eb; border-color: #d3e7db; }
     .ticket-reply.system { justify-self: center; max-width: 100%; background: #edf3ef; font-size: 12px; }
     .ticket-reply-meta { color: #496a5e; font-size: 12px; margin-bottom: 5px; font-weight: 650; }
@@ -577,6 +589,7 @@
         <select id="ticketGroup" class="ticket-control">
           <option value="">全部</option>
           <option value="pending_confirm,open,in_progress,transferred_human">办理中</option>
+          <option value="resolution:awaiting_confirmation">待我确认方案</option>
           <option value="resolved,closed">已结束</option>
         </select>
         <button class="ticket-control" id="refreshTickets" type="button">刷新</button>
@@ -625,6 +638,7 @@
   <script src="/assets/chat-recovery.js"></script>
   <script src="/assets/knowledge-links.js"></script>
   <script src="/assets/chat-history-workspace.js"></script>
+  <script src="/assets/ticket-resolution.js"></script>
   <script>
     // ---- 登录守卫 ----
     const token = localStorage.getItem('token');
@@ -855,6 +869,26 @@
     const refreshTicketDetail = document.getElementById('refreshTicketDetail');
     const replyableTickets = new Set(['open', 'in_progress', 'transferred_human']);
     const ticketDrafts = new Map();
+    const ticketResolution = createTicketResolution({
+      document,
+      request: ticketRequestJSON,
+      isCurrent: id => activeTicket?.id === id && ticketDrawer.open,
+      canRespond: () => canUseSession() && localStorage.getItem('token') === token &&
+        !ticketDrafts.get(activeTicket?.id)?.sending,
+      refresh: async id => {
+        if (activeTicket?.id !== id) return;
+        await refreshOpenTicket(false, true);
+        refreshConversationTickets();
+      },
+      makeRequestID: () => window.crypto.randomUUID(),
+      existingNote: id => ticketDrafts.get(id)?.value,
+      onReopened: (id, note) => {
+        const saved = ticketDrafts.get(id);
+        if (!saved || saved.sending || saved.value.trim() !== note) return;
+        ticketDrafts.delete(id);
+        if (activeTicket?.id === id) ticketMessage.value = '';
+      },
+    });
     const staffReplyReads = new Map();
     let ticketPage = 1;
     let ticketRequest = 0;
@@ -862,6 +896,12 @@
     let ticketOpener;
     let activeTicket;
     let ticketPoll;
+
+    window.addEventListener('storage', event => {
+      if ((event.key === 'token' || event.key === null) && localStorage.getItem('token') !== token) {
+        ticketResolution.disable();
+      }
+    });
 
     function ticketRequestJSON(path, body, timeout = 12000) {
       return sessionRequestJSON(path, {method: body ? 'POST' : 'GET', data: body, timeout});
@@ -959,6 +999,7 @@
     }
 
     function leaveTicketDetail() {
+      ticketResolution.clear();
       activeTicket = null;
       clearTimeout(ticketPoll);
       ticketDetailView.hidden = ticketCompose.hidden = backToTickets.hidden = true;
@@ -1002,7 +1043,7 @@
       }
     }
 
-    async function refreshOpenTicket(background = false) {
+    async function refreshOpenTicket(background = false, reportFailure = false) {
       const selected = activeTicket;
       if (!selected || !canUseSession()) return;
       clearTimeout(ticketPoll);
@@ -1010,7 +1051,7 @@
       try {
         const {ticket} = await ticketRequestJSON('/api/tickets/' + encodeURIComponent(selected.id));
         if (activeTicket !== selected || request !== selected.request || !canUseSession()) return;
-        const snapshot = JSON.stringify(ticket);
+        const snapshot = JSON.stringify([ticket, Boolean(ticketDrafts.get(selected.id)?.sending)]);
         if (selected.snapshot !== snapshot) {
           const firstLoad = !selected.snapshot;
           const nearBottom = ticketDetailView.scrollHeight - ticketDetailView.clientHeight - ticketDetailView.scrollTop < 70;
@@ -1023,17 +1064,19 @@
           }
           if (!firstLoad && nearBottom) ticketDetailView.scrollTop = ticketDetailView.scrollHeight;
         }
-        selected.reopen = ticket.status === 'resolved';
-        ticketCompose.hidden = !selected.reopen && !replyableTickets.has(ticket.status);
+        const pendingResolution = ticket.resolution?.state === 'awaiting_confirmation';
+        selected.reopen = ticket.status === 'resolved' && !pendingResolution;
+        ticketCompose.hidden = pendingResolution || (!selected.reopen && !replyableTickets.has(ticket.status));
         renderTicketSendAction(selected);
         refreshTicketDetail.hidden = true;
         if (document.visibilityState !== 'hidden') markTicketRead(ticket);
-      } catch {
+      } catch (error) {
         if (activeTicket !== selected || request !== selected.request) return;
         if (!background || loginRequired) {
           if (!selected.snapshot) ticketDetail.textContent = loginRequired ? '请重新登录后查看详情。' : '工单详情加载失败。';
           refreshTicketDetail.hidden = loginRequired;
         }
+        if (reportFailure) throw error;
       } finally {
         if (activeTicket === selected && request === selected.request) scheduleTicketPoll();
       }
@@ -1079,7 +1122,9 @@
         replies.appendChild(entry);
       }
       if (!replies.children.length) replies.appendChild(ticketText('p', '还没有留言。客服回复后会显示在这里。', 'ticket-note'));
-      ticketDetail.replaceChildren(header, ticketText('h3', ticket.description, 'ticket-detail-title'), progress,
+      const title = ticketText('h3', ticket.description, 'ticket-detail-title');
+      const resolution = ticketResolution.render(ticket);
+      ticketDetail.replaceChildren(header, title, ...(resolution ? [resolution] : []), progress,
         ticketText('h4', '工单留言', 'ticket-thread-title'), replies);
       if (ticket.status === 'pending_confirm') {
         const confirm = ticketButton('确认提交', async () => {
@@ -1100,7 +1145,9 @@
         ticketDetail.appendChild(confirm);
         ticketDetail.appendChild(note);
       } else if (ticket.status === 'resolved') {
-        ticketDetail.appendChild(ticketText('p', '如果问题仍在，请补充现象并重新打开工单。', 'ticket-note'));
+        if (ticket.resolution?.state !== 'awaiting_confirmation') {
+          ticketDetail.appendChild(ticketText('p', '如果问题仍在，请补充现象并重新打开工单。', 'ticket-note'));
+        }
       } else if (!replyableTickets.has(ticket.status)) {
         ticketDetail.appendChild(ticketText('p', '工单已结束，留言记录仍可查看。', 'ticket-note'));
       }
@@ -1153,7 +1200,7 @@
       } catch (error) {
         const pending = ticketDrafts.get(selected.id);
         if (pending?.requestID === requestID) {
-          if (error.code === 'TICKET_REPLY_CLOSED' || error.code === 'TICKET_REOPEN_STATE') {
+          if (['TICKET_REPLY_CLOSED', 'TICKET_REOPEN_STATE', 'TICKET_RESOLUTION_REQUIRED'].includes(error.code)) {
             ticketDrafts.set(selected.id, {value});
           } else {
             pending.sending = false;
@@ -1177,6 +1224,9 @@
       const title = ticketText('div', ticket.description, 'ticket-row-title');
       const meta = ticketText('div', `工单 #${ticket.id}`, 'ticket-row-meta');
       meta.appendChild(ticketBadge(ticket.status));
+      if (ticket.resolution?.state === 'awaiting_confirmation') {
+        meta.appendChild(ticketText('span', '待确认方案', 'ticket-unread'));
+      }
       if (hasUnreadTicket(ticket)) meta.appendChild(ticketText('span', '新回复', 'ticket-unread'));
       title.appendChild(meta);
       const detail = ticketButton('查看详情', () => showTicketDetail(ticket.id, detail));
@@ -1208,7 +1258,8 @@
       try {
         const params = [];
         if (ticketScope) params.push('conversation_id=' + encodeURIComponent(ticketScope));
-        if (ticketGroup.value) params.push('status=' + encodeURIComponent(ticketGroup.value));
+        if (ticketGroup.value === 'resolution:awaiting_confirmation') params.push('resolution_state=awaiting_confirmation');
+        else if (ticketGroup.value) params.push('status=' + encodeURIComponent(ticketGroup.value));
         if (page > 1) params.push('page=' + page);
         const data = await ticketRequestJSON('/api/tickets' + (params.length ? '?' + params.join('&') : ''));
         if (request !== ticketRequest || !canUseSession()) return;
@@ -1535,9 +1586,12 @@
       if (loginRequired) return;
       loginRequired = true;
       historyWorkspace.close();
+      ticketResolution.disable();
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       if (activeTicket) {
-        ticketMessageStatus.textContent = ticketDrafts.get(activeTicket.id)?.value.trim()
+        const hasDraft = ticketDrafts.get(activeTicket.id)?.value.trim() ||
+          ticketResolution.draftEntries().some(([ticketID]) => ticketID === activeTicket.id);
+        ticketMessageStatus.textContent = hasDraft
           ? '登录已失效。关闭工单后，可先复制未保存内容再重新登录。'
           : '登录已失效，请关闭工单后重新登录。';
       }
@@ -1576,6 +1630,10 @@
         if (!draft.value.trim()) continue;
         const state = draft.requestID ? '留言发送结果待核对' : '未发送留言';
         sections.push(`工单 #${ticketID} ${state}\n${draft.value}`);
+      }
+      for (const [ticketID, note] of ticketResolution.draftEntries()) {
+        const prior = ticketDrafts.get(ticketID)?.value;
+        if (prior?.trim() !== note.trim()) sections.push(`工单 #${ticketID} 未提交的方案反馈\n${note}`);
       }
       if (!sections.length) {
         copyStatus.textContent = '没有可复制的未保存内容。';

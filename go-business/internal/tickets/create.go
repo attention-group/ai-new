@@ -54,7 +54,7 @@ func (w *Writer) Create(ctx context.Context, input CreateInput) (map[string]any,
 	}
 	existing, err := scanTicket(tx.QueryRowContext(ctx, db.LockRows(w.db, ticketSelect+" WHERE dedup_key = ?"), key))
 	switch {
-	case err == nil && existing.Status != string(StatusResolved):
+	case err == nil && !existing.canReleaseDedupKey():
 		if err := w.linkConversation(ctx, tx, input.ConversationID, existing.ID); err != nil {
 			return nil, false, err
 		}
@@ -88,6 +88,17 @@ func (w *Writer) Create(ctx context.Context, input CreateInput) (map[string]any,
 		return nil, false, fmt.Errorf("提交建单事务: %w", err)
 	}
 	return ticket.payload(), true, nil
+}
+
+func (t *Ticket) canReleaseDedupKey() bool {
+	switch Status(t.Status) {
+	case StatusResolved:
+		return t.latestResolution()["state"] != resolutionPending
+	case StatusClosed:
+		return t.latestResolution()["state"] == "confirmed"
+	default:
+		return false
+	}
 }
 
 func (w *Writer) insertTicket(ctx context.Context, tx *sql.Tx, ticket Ticket, conversationID string) (Ticket, error) {

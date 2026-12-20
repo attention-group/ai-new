@@ -56,6 +56,25 @@ def test_admin_only_and_only_resolved_tickets_create_drafts(review):
     assert _request(review, "GET", "/feedback")["metrics"]["feedback_rate"] is None
 
 
+def test_confirmed_closed_ticket_can_create_a_draft(review):
+    proposal = {"kind": "resolution_proposal", "source": "human", "resolution_id": "proposal-1"}
+    confirmed = {"kind": "resolution_decision", "source": "customer", "decision": "confirm",
+                 "resolution_id": "proposal-1"}
+    with database.SessionLocal() as db:
+        for ticket_id, replies in (
+            ("T-confirmed", [proposal, confirmed]),
+            ("T-canceled", [proposal]),
+            ("T-reopened", [proposal, confirmed, {"source": "customer", "reopen": True}]),
+        ):
+            db.add(Ticket(id=ticket_id, dedup_key=ticket_id, user_id="u-customer", user_name="Customer",
+                          description="Private details", status="closed", created_at=100, replies=replies))
+        db.commit()
+    result = _request(review, "POST", "/drafts", json={"ticket_id": "T-confirmed"})["draft"]
+    assert result["ticket_id"] == "T-confirmed" and not result["content"]
+    for ticket_id in ("T-canceled", "T-reopened"):
+        _request(review, "POST", "/drafts", expected=409, json={"ticket_id": ticket_id})
+
+
 def test_publication_preview_and_withdrawal_use_real_search(review, monkeypatch):
     cache_values = {}
     monkeypatch.setenv("RETRIEVAL_MODE", "keyword")

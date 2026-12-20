@@ -38,7 +38,7 @@ func (r *Repository) Detail(ctx context.Context, id, owner string) (map[string]a
 	}
 	steps, sources := troubleshootItems(ticket.TriedSteps, false), troubleshootItems(ticket.Evidence, true)
 	replies := detailReplies(ticket.Replies, ticket.CreatedAt)
-	result := ticket.payload()
+	result := ticket.resolutionPayload()
 	edition, err := readHandoffEdition(ctx, tx, ticket.ID, ticket.UserID)
 	if err != nil {
 		return nil, "", err
