@@ -1,0 +1,42 @@
+#consultLibrary[open] { grid-template-rows: auto minmax(0, 1fr); }
+.consult-library-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.consult-library-filters label { grid-column: 1 / -1; font-size: 13px; }
+.consult-library-filters select { grid-column: 1 / -1; width: 100%; min-width: 0; }
+.consult-library-filters input { grid-column: 1 / -1; min-width: 0; }
+.consult-library-filters button { grid-column: 2; }
+.consult-library-body h3 { font-size: 16px; }
+.consult-library-list { padding: 0; }
+.consult-library-list mark { color: inherit; background: #ffedaf; }
+.consult-library-pages { margin: 6px 0 18px; }
+.consult-source-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; }
+#sourceDrawer[data-consultation="true"][open] { grid-template-rows: auto auto auto minmax(0, 1fr); }
+.consult-source-actions[hidden], .consult-source-actions [hidden], .consultation-draft[hidden] { display: none; }
+.consult-source-actions p { margin: 0 auto 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.consult-source-section { display: flex; align-items: center; gap: 6px 9px; flex-wrap: wrap; width: 100%; }
+.consult-source-section select { min-width: 0; flex: 1 1 170px; width: 100%; text-overflow: ellipsis; }
+.consult-source-section label, .consult-source-section p { font-size: 13px; }
+.consultation-draft {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  margin: 0 0 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.consultation-draft h2 { font-size: 13px; }
+.consultation-draft p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.consultation-draft .ticket-toolbar { justify-content: end; align-self: center; }
+@media (max-width: 600px) {
+  .consultation-draft { grid-template-columns: minmax(0, 1fr); }
+  .consultation-draft .ticket-toolbar { justify-content: start; }
+  .consult-source-actions button, .consult-library-pages button { min-height: 38px; }
+}

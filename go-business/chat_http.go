@@ -141,6 +141,18 @@ type agentReply struct {
 }
 
 var chatRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+var consultationRevisionPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+type consultationDocument struct {
+	ID       string `json:"id"`
+	Revision string `json:"revision"`
+	Start    int    `json:"start_line,omitempty"`
+	End      int    `json:"end_line,omitempty"`
+}
+
+func (d consultationDocument) validRange() bool {
+	return d.Start == 0 && d.End == 0 || d.Start > 0 && d.End >= d.Start && d.End <= 16<<20
+}
 
 func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool) {
 	fields, ok := decodePublicObject(w, r)
@@ -183,6 +195,15 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 			return
 		}
 	}
+	var document *consultationDocument
+	if raw, exists := fields["document"]; exists {
+		if json.Unmarshal(raw, &document) != nil || document == nil ||
+			!validConsultationSourceID(document.ID) || !consultationRevisionPattern.MatchString(document.Revision) || !document.validRange() ||
+			!catalogIDPattern.MatchString(edition) {
+			chatFailure(w, http.StatusUnprocessableEntity, "指定资料需要有效的资料编号、修订和咨询版本", nil)
+			return
+		}
+	}
 	var requestID string
 	if raw, exists := fields["request_id"]; exists {
 		requestID, valid = ticketString(raw)
@@ -191,7 +212,7 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 			return
 		}
 	}
-	turn := newChatTurn(userID, requestID, selected, edition, message)
+	turn := newChatTurn(userID, requestID, selected, edition, message, document)
 	replay, err := c.store.startTurn(r.Context(), &turn, selected)
 	if errors.Is(err, sql.ErrNoRows) {
 		chatFailure(w, http.StatusNotFound, "会话不存在", nil)
@@ -230,7 +251,11 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 	}
 	defer c.store.releaseTurn(r.Context(), turn)
 	id := turn.conversationID
-	payload, err := json.Marshal(map[string]any{"user_id": userID, "message": message, "edition_id": edition, "conversation_id": id})
+	agentPayload := map[string]any{"user_id": userID, "message": message, "edition_id": edition, "conversation_id": id}
+	if document != nil {
+		agentPayload["document"] = document
+	}
+	payload, err := json.Marshal(agentPayload)
 	if err != nil {
 		chatFailure(w, http.StatusInternalServerError, "编码 Agent 请求失败", err)
 		return
@@ -240,6 +265,10 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 		action = "stream"
 	}
 	target := c.agentURL.JoinPath("internal", "agent", "scoped", action)
+	if document != nil {
+		// Use a dedicated endpoint so older agents fail closed during a rolling upgrade.
+		target = c.agentURL.JoinPath("internal", "agent", "scoped", "document", action)
+	}
 	request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.String(), bytes.NewReader(payload))
 	if err != nil {
 		chatFailure(w, http.StatusBadGateway, "Agent 请求失败", err)
@@ -255,6 +284,27 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 		return
 	}
 	defer response.Body.Close()
+	if document != nil && response.StatusCode == http.StatusConflict {
+		var failure struct {
+			Detail struct {
+				Code string `json:"code"`
+			} `json:"detail"`
+		}
+		if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&failure) == nil {
+			switch failure.Detail.Code {
+			case "consultation_document_changed":
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"code": failure.Detail.Code, "detail": "资料已更新，请重新打开原文核对后再提问。",
+				})
+				return
+			case "consultation_document_unavailable":
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"code": failure.Detail.Code, "detail": "该资料或版本已不可用，请调整资料后再提问。",
+				})
+				return
+			}
+		}
+	}
 	if response.StatusCode == http.StatusTooManyRequests {
 		c.recordFailure(userID, id, action, "rate_limited", started)
 		var detail map[string]any

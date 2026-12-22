@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>AI 客服与工单助手</title>
   <link rel="stylesheet" href="/assets/knowledge-reader.css" />
+  <link rel="stylesheet" href="/assets/consultation-library.css" />
   <style>
     :root {
       --bg: #f3f5f9;
@@ -508,6 +509,7 @@
           <div class="chat-actions">
             <span id="connectionStatus" role="status" aria-live="polite">正在同步历史…</span>
             <button class="ticket-control" id="syncHistory" type="button">同步历史</button>
+            <button class="ticket-control" id="openConsultLibrary" type="button" aria-controls="consultLibrary" aria-haspopup="dialog">查版本资料</button>
             <button class="ticket-control" id="openHandoff" type="button" aria-controls="handoffPanel" aria-expanded="false">转人工</button>
             <button class="ticket-control" id="conversationTickets" type="button" hidden>本会话工单</button>
             <button class="ticket-control" id="cancelHistory" type="button" hidden>取消同步</button>
@@ -552,6 +554,17 @@
         <div class="composer">
           <button id="jumpLatest" class="jump-latest" type="button" hidden>返回最新消息</button>
           <div class="inner">
+            <section id="consultationDraft" class="consultation-draft" aria-labelledby="draftDocumentTitle" hidden>
+              <div>
+                <h2 id="draftDocumentTitle"></h2>
+                <p id="draftDocumentStatus" role="status"></p>
+              </div>
+              <div class="ticket-toolbar">
+                <button class="ticket-control" id="draftDocumentVersion" type="button">切换到资料版本</button>
+                <button class="ticket-control" id="draftDocumentReview" type="button">查阅原文</button>
+                <button class="ticket-control" id="draftDocumentRemove" type="button">移除资料</button>
+              </div>
+            </section>
             <div class="box">
               <textarea id="msgInput" rows="1" aria-label="输入咨询问题" enterkeyhint="send" placeholder="选择所购版本后提问"></textarea>
               <button class="send" id="sendBtn" title="发送">➤</button>
@@ -564,6 +577,7 @@
   </div>
 
   <dialog class="ticket-drawer history-workspace" id="historyWorkspace"></dialog>
+  <dialog class="ticket-drawer history-workspace" id="consultLibrary"></dialog>
 
   <dialog class="ticket-drawer" id="ticketDrawer" aria-labelledby="ticketDrawerTitle">
     <header class="drawer-head">
@@ -609,6 +623,16 @@
         <button class="ticket-control" id="closeSource" type="button" autofocus>关闭</button>
       </div>
     </header>
+    <div class="consult-source-actions" id="consultSourceActions" hidden>
+      <p id="consultSourceVersion"></p>
+      <button class="ticket-control" id="retryConsultSource" type="button" hidden>重新加载原文</button>
+      <button class="ticket-control ticket-primary" id="attachConsultSource" type="button" disabled>指定这份资料</button>
+      <div class="consult-source-section" id="consultSourceSection" hidden>
+        <label for="consultSourceOutline">资料小节</label>
+        <select class="ticket-control" id="consultSourceOutline"></select>
+        <p id="consultSourceLines" role="status"></p>
+      </div>
+    </div>
 <form class="knowledge-source-search" id="sourceSearch" role="search" aria-label="参考资料内查找">
       <input class="ticket-control" id="sourceQuery" type="search" aria-label="在参考资料内查找" placeholder="查找错误码或原文" maxlength="120" disabled>
       <button class="ticket-control" id="sourceFind" type="submit" disabled>查找</button>
@@ -625,6 +649,7 @@
   <script src="/assets/chat-recovery.js"></script>
   <script src="/assets/knowledge-links.js"></script>
   <script src="/assets/chat-history-workspace.js"></script>
+  <script src="/assets/consultation-library.js"></script>
   <script>
     // ---- 登录守卫 ----
     const token = localStorage.getItem('token');
@@ -1390,7 +1415,9 @@
       list.className = 'src-list';
       const kindText = { manual: '手册', faq: 'FAQ', rule: '规则' };
       sources.forEach(s => {
-        const label = `${kindText[s.kind] || '资料'} · ${s.title}`;
+        const lines = s.consultation?.start_line > 0
+          ? ' · 第 ' + s.consultation.start_line + '–' + s.consultation.end_line + ' 行' : '';
+        const label = `${kindText[s.kind] || '资料'} · ${s.title}` + lines;
         const chip = s.id ? ticketButton(label, () => showSource(s, chip), 'src-chip')
           : ticketText('span', label, 'src-chip');
         list.appendChild(chip);
@@ -1425,8 +1452,7 @@
       match.scrollIntoView({block: 'center'});
     }
 
-    sourceSearch.addEventListener('submit', event => {
-      event.preventDefault();
+    function findInSource() {
       if (sourceText === null || !canUseSession()) return;
       const query = sourceQuery.value.trim();
       const result = renderKnowledgeContent(sourceContent, sourceText, query);
@@ -1439,6 +1465,10 @@
         sourceReading.scrollTop = 0;
         sourceStatus.textContent = query ? '原文中没有找到匹配内容。' : '';
       }
+    }
+    sourceSearch.addEventListener('submit', event => {
+      event.preventDefault();
+      findInSource();
     });
     sourcePrevious.addEventListener('click', () => {
       if (sourceMatches.length > 1) showSourceMatch(sourceMatchIndex - 1);
@@ -1449,10 +1479,62 @@
 
     let sourceRequest = 0;
     let sourceOpener;
+    let reviewingConsultSource = null;
+    let readyConsultSource = null;
+    const consultSourceActions = document.getElementById('consultSourceActions');
+    const consultSourceVersion = document.getElementById('consultSourceVersion');
+    const attachConsultSource = document.getElementById('attachConsultSource');
+    const retryConsultSource = document.getElementById('retryConsultSource');
+    const consultationOutline = createConsultationOutline({
+      container: document.getElementById('consultSourceSection'),
+      select: document.getElementById('consultSourceOutline'),
+      summary: document.getElementById('consultSourceLines'),
+      displaySection: (text, section) => {
+        if (!readyConsultSource) return;
+        readyConsultSource = {...readyConsultSource, section};
+        const updated = reviewingConsultSource.source.revision && reviewingConsultSource.source.revision !== readyConsultSource.revision;
+        attachConsultSource.textContent = updated ? (section ? '确认更新并指定此节' : '确认更新并指定资料') :
+          (section ? '指定这一节' : '指定这份资料');
+        renderSourceText(text);
+        if (sourceQuery.value) findInSource();
+      },
+    });
+
+    function renderSourceText(text) {
+      sourceText = text;
+      sourceMatches = [];
+      sourceMatchIndex = -1;
+      sourceStatus.textContent = '';
+      sourceReading.scrollTop = 0;
+      renderKnowledgeContent(sourceContent, sourceText);
+      sourceQuery.disabled = sourceFind.disabled = false;
+      sourcePrevious.disabled = sourceNext.disabled = true;
+    }
+    function reviewedCitation(source) {
+      const anchor = source.consultation;
+      if (source.edition || !anchor?.edition_id) return source;
+      return {
+        ...source,
+        edition: anchor.edition_id,
+        editionLabel: historyEditionLabels.get(anchor.edition_id) || anchor.edition_id,
+        revision: anchor.revision,
+        section: anchor.start_line > 0 ? {start_line: anchor.start_line, end_line: anchor.end_line} : null,
+      };
+    }
+
     async function showSource(source, opener) {
       if (!canUseSession()) return;
+      source = reviewedCitation(source);
       const request = ++sourceRequest;
       sourceOpener = opener;
+      reviewingConsultSource = source.edition ? {source, opener, conversation: conversationID} : null;
+      readyConsultSource = null;
+      consultSourceActions.hidden = !reviewingConsultSource;
+      sourceDrawer.setAttribute('data-consultation', String(Boolean(reviewingConsultSource)));
+      consultationOutline.clear();
+      consultSourceVersion.textContent = source.editionLabel || '';
+      retryConsultSource.hidden = true;
+      attachConsultSource.disabled = true;
       sourceTitle.textContent = source.title;
       showOfficialSourceLink(document.getElementById('sourceOfficial'));
       sourceContent.textContent = '正在加载参考资料…';
@@ -1465,23 +1547,53 @@
       sourceReading.scrollTop = 0;
       if (!sourceDrawer.open) sourceDrawer.showModal();
       try {
-        const details = await ticketRequestJSON('/api/sources/' + encodeURIComponent(source.id));
+        const path = source.edition ? consultationSourcePath(source.edition, source.id) :
+          '/api/sources/' + encodeURIComponent(source.id);
+        const details = await ticketRequestJSON(path);
         if (request !== sourceRequest || !sourceDrawer.open || !canUseSession()) return;
+        if (reviewingConsultSource) {
+          if (details.id !== source.id || details.edition_id !== source.edition || !/^[a-f0-9]{64}$/.test(details.revision)) {
+            throw new Error('读取的资料版本不一致。');
+          }
+          const updated = source.revision && source.revision !== details.revision;
+          readyConsultSource = {
+            id: details.id, title: details.title, revision: details.revision,
+            edition: source.edition, editionLabel: source.editionLabel, query: source.query,
+          };
+          consultSourceVersion.textContent = source.editionLabel + (updated ? ' · 资料已更新，请核对原文' : '');
+          sourceQuery.value = source.query || '';
+          consultationOutline.review(details, updated ? null : source.section);
+          attachConsultSource.disabled = false;
+        } else {
+          renderSourceText(details.content || '');
+        }
         sourceTitle.textContent = details.title || source.title;
-        sourceText = details.content || '';
-        renderKnowledgeContent(sourceContent, sourceText);
-        sourceQuery.disabled = sourceFind.disabled = false;
         showOfficialSourceLink(document.getElementById('sourceOfficial'), details.content);
       } catch (error) {
         if (request !== sourceRequest || !sourceDrawer.open) return;
         sourceContent.textContent = error.status === 404 ? '该资料已下架或当前账号无权访问。' : '资料加载失败，请关闭后重试。';
+        retryConsultSource.hidden = !reviewingConsultSource || error.status === 404;
       }
     }
+    retryConsultSource.addEventListener('click', () => {
+      if (reviewingConsultSource) showSource(reviewingConsultSource.source, reviewingConsultSource.opener);
+    });
+    attachConsultSource.addEventListener('click', () => {
+      if (!canOpenHistoryWorkspace() || !readyConsultSource ||
+          reviewingConsultSource?.conversation !== conversationID || !sourceDrawer.open) return;
+      consultationDraft.attach(readyConsultSource);
+      sourceDrawer.close();
+      consultationLibrary.close();
+      input.focus();
+      showStatus('已指定资料。确认问题和咨询版本后即可发送。');
+    });
     document.getElementById('closeSource').addEventListener('click', () => sourceDrawer.close());
     sourceDrawer.addEventListener('close', () => {
       if (sourceDrawer.open) return;
       ++sourceRequest;
-      sourceOpener?.focus();
+      if (readyConsultSource && consultationDraft.current() === readyConsultSource) input.focus();
+      else sourceOpener?.focus();
+      reviewingConsultSource = readyConsultSource = null;
     });
 
     function escapeHtml(s) {
@@ -1524,6 +1636,8 @@
       openHandoffButton.disabled = recovery.sending || loginRequired || creatingConversation || loadingConversations;
       if (activeHandoff) confirmHandoff.disabled = openHandoffButton.disabled || activeHandoff.sending;
       openHistoryWorkspaceButton.disabled = !canOpenHistoryWorkspace();
+      openConsultLibrary.disabled = !canOpenHistoryWorkspace();
+      consultationDraft.busy(busy || Boolean(activeHandoff?.sending));
       for (const button of log.querySelectorAll('.answer-save-history')) {
         button.disabled = openHistoryWorkspaceButton.disabled;
       }
@@ -1535,6 +1649,8 @@
       if (loginRequired) return;
       loginRequired = true;
       historyWorkspace.close();
+      consultationLibrary.close();
+      if (sourceDrawer.open) sourceDrawer.close();
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       if (activeTicket) {
         ticketMessageStatus.textContent = ticketDrafts.get(activeTicket.id)?.value.trim()
@@ -1765,13 +1881,14 @@
     function selectFirstConversation(item) {
       if (conversationID || !item.id) return;
       conversationListRequest++;
+      consultationDraft.move(conversationID, item.id);
       conversationID = item.id;
       // Move the local retry to the adopted conversation without changing the original request payload.
       for (const [key, attempt] of pendingChatTurns) {
         if (attempt.conversationID) continue;
         pendingChatTurns.delete(key);
         attempt.conversationID = item.id;
-        attempt.key = chatTurnKey(item.id, attempt.editionID, attempt.text);
+        attempt.key = chatTurnKey(item.id, attempt.editionID, attempt.text, attempt.document);
         pendingChatTurns.set(attempt.key, attempt);
       }
       if (!conversations.some(conversation => conversation.id === item.id)) conversations.unshift(item);
@@ -1818,6 +1935,7 @@
         uncertain: recovery.uncertain, retained: [...uncertainTexts.children],
       });
       conversationID = id;
+      consultationDraft.select(id);
       requestedHistoryJump = historyJump;
       historyMessageTargets.clear();
       historyFocusedTarget = null;
@@ -1887,6 +2005,7 @@
       productQuestions.replaceChildren(...questions.map(question =>
         ticketButton(question, () => fillAndSend(question), 'suggestion')));
       document.getElementById('productSuggestions').hidden = questions.length === 0;
+      consultationDraft.refresh();
       input.placeholder = product ? `输入关于 ${product} 的问题` : '选择所购版本后提问';
       if (follow) scrollBottom();
       else updateJumpLatest();
@@ -1895,14 +2014,23 @@
 
     const pendingChatTurns = new Map();
 
-    function chatTurnKey(conversation, edition, text) {
-      return JSON.stringify([conversation, edition, text]);
+    function chatTurnKey(conversation, edition, text, document) {
+      const scope = document ? [document.id, document.revision] : [];
+      if (document?.section) scope.push(document.section.start_line, document.section.end_line);
+      return JSON.stringify([conversation, edition, text, ...scope]);
     }
 
-    function chatPayload(text, requestID) {
+    function chatPayload(text, requestID, document) {
       const payload = {message: text, request_id: requestID};
       if (conversationID) payload.conversation_id = conversationID;
       if (consultEdition.value) payload.edition_id = consultEdition.value;
+      if (document) {
+        payload.document = {id: document.id, revision: document.revision};
+        if (document.section) {
+          payload.document.start_line = document.section.start_line;
+          payload.document.end_line = document.section.end_line;
+        }
+      }
       return JSON.stringify(payload);
     }
 
@@ -2021,14 +2149,46 @@
     });
     const openHistoryWorkspaceButton = document.getElementById('openHistoryWorkspace');
     const isHistorySessionActive = () => canUseSession() && localStorage.getItem('token') === token;
+    async function historySessionRequest(path, options) {
+      if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+      const data = await sessionRequestJSON(path, options);
+      if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+      return data;
+    }
+    const openConsultLibrary = document.getElementById('openConsultLibrary');
+    const consultationLibrary = createConsultationLibrary({
+      dialog: document.getElementById('consultLibrary'),
+      request: historySessionRequest,
+      editions: () => Array.from(consultationProducts, ([id, product]) => ({id, label: historyEditionLabels.get(id) || product})),
+      canUse: isHistorySessionActive,
+      openSource: showSource,
+    });
+    const consultationDraft = createConsultationDraft({
+      container: document.getElementById('consultationDraft'),
+      title: document.getElementById('draftDocumentTitle'),
+      status: document.getElementById('draftDocumentStatus'),
+      adjust: document.getElementById('draftDocumentVersion'),
+      inspect: document.getElementById('draftDocumentReview'),
+      remove: document.getElementById('draftDocumentRemove'),
+      canUse: isHistorySessionActive,
+      readVersion: () => consultEdition.value,
+      chooseVersion: edition => {
+        if (!consultationProducts.has(edition)) {
+          showStatus('该版本当前不可咨询。请查阅其他资料或移除已指定的资料。');
+          return;
+        }
+        restoreConsultEdition(edition);
+        input.focus();
+      },
+      review: showSource,
+      onChange: () => input.focus(),
+    });
+    openConsultLibrary.addEventListener('click', () => {
+      if (canOpenHistoryWorkspace()) consultationLibrary.open(openConsultLibrary, consultEdition.value);
+    });
     const historyWorkspace = createChatHistoryWorkspace({
       dialog: document.getElementById('historyWorkspace'),
-      request: async (path, options) => {
-        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
-        const data = await sessionRequestJSON(path, options);
-        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
-        return data;
-      },
+      request: historySessionRequest,
       openMessage: openHistoryMessage,
       openSource: showSource,
       editionLabel: id => historyEditionLabels.get(id),
@@ -2043,6 +2203,8 @@
     window.addEventListener('pagehide', () => {
       pageActive = false;
       historyWorkspace.close();
+      consultationLibrary.close();
+      if (sourceDrawer.open) sourceDrawer.close();
       clearTimeout(ticketPoll);
       recovery.cancelSync();
     });
@@ -2089,7 +2251,7 @@
       const wait = Math.max(0, Number(response.headers?.get('Retry-After')) || 0);
       const retry = response.status === 429 || detail.code === 'chat_busy';
       const message = detail.detail || (response.status === 429 ? '请求太频繁。' : '当前会话暂时无法接收新问题。');
-      throw Object.assign(new Error(message), {rejected: true, retry, wait});
+      throw Object.assign(new Error(message), {rejected: true, retry, wait, code: detail.code});
     }
 
     async function streamChat(payload, typingEl) {
@@ -2153,13 +2315,75 @@
       throw new Error('stream ended before completion');
     }
 
+    function clearRetainedQuestion(attempt) {
+      if (!attempt.retained) return;
+      const retained = document.getElementById('uncertainTexts');
+      retained.replaceChildren(...Array.from(retained.children).filter(item => item !== attempt.retained));
+      document.getElementById('uncertainQuestions').hidden = !retained.children.length;
+      if (attempt.document && !retained.children.length) recovery.uncertain = false;
+    }
+
+    function showPendingDocumentQuestion(attempt) {
+      const section = document.createElement('section');
+      const status = ticketText('p', '可核对原请求是否已经保存。');
+      status.setAttribute('role', 'status');
+      const check = ticketButton('核对这次提问', async () => {
+        const stillCurrent = () => isHistorySessionActive() && !recovery.sending &&
+          attempt.conversationID === conversationID && pendingChatTurns.get(attempt.key) === attempt;
+        if (!stillCurrent() || check.disabled) return;
+        check.disabled = true;
+        status.textContent = '正在核对…';
+        try {
+          const result = await historySessionRequest('/api/chat/requests/' + encodeURIComponent(attempt.requestID));
+          if (!stillCurrent()) return;
+          if (result.state === 'saved' && result.conversation_id && result.message_id) {
+            if (!conversationID) selectFirstConversation({id: result.conversation_id});
+            if (conversationID !== result.conversation_id) throw new Error('会话不一致');
+            pendingChatTurns.delete(attempt.key);
+            clearRetainedQuestion(attempt);
+            consultationDraft.finish(conversationID, attempt.document);
+            requestedHistoryJump = {conversationID, messageID: result.message_id};
+            status.textContent = '回答已保存，正在同步历史。';
+            await recovery.sync();
+          } else {
+            status.textContent = result.state === 'running' ? '仍在处理，可以稍后再核对。' :
+              '暂未看到已保存的回答，可以使用原请求重试。';
+          }
+        } catch {
+          status.textContent = '暂时无法核对，请重试。';
+        } finally {
+          check.disabled = false;
+        }
+      }, 'ticket-control');
+      const resend = ticketButton('用原资料重试', () => handleSend(attempt), 'ticket-control');
+      const title = attempt.document.section ? ' · ' + attempt.document.section.title : '';
+      section.append(ticketText('p', attempt.text + '\n指定资料：' + attempt.document.title + title), status, check, resend);
+      return section;
+    }
+
     async function handleSend(retry = null) {
       const text = retry ? retry.text : input.value.trim();
       if (!text || creatingConversation || loadingConversations || (retry && retry.conversationID !== conversationID)) return;
       const editionID = consultEdition.value;
-      const key = retry?.key || chatTurnKey(conversationID, editionID, text);
+      const documentScope = retry ? retry.document : consultationDraft.current();
+      if (!retry && documentScope) {
+        if (documentScope.error) {
+          showStatus('请重新查阅指定资料，或移除资料后再提问。');
+          return;
+        }
+        if (documentScope.edition !== editionID) {
+          showStatus('请切换到指定资料的版本，或移除指定资料后再发送。');
+          return;
+        }
+      }
+      const key = retry?.key || chatTurnKey(conversationID, editionID, text, documentScope);
       const previous = pendingChatTurns.get(key);
       if (retry && previous !== retry) return;
+      if (!retry && Array.from(pendingChatTurns.values()).some(attempt => attempt.retained && attempt.document &&
+          attempt.conversationID === conversationID && attempt.text === text && attempt.key !== key)) {
+        showStatus('这条问题有一笔指定资料的发送结果待核对，请先核对或使用原请求重试。');
+        return;
+      }
       const wait = Math.ceil(((previous?.retryAt || 0) - Date.now()) / 1000);
       if (wait > 0) {
         showStatus(`请在 ${wait} 秒后重试。`);
@@ -2167,7 +2391,11 @@
       }
       if (!recovery.beginSend()) return;
       renderedHistory = null;
-      const attempt = previous || {key, text, conversationID, editionID, payload: chatPayload(text, window.crypto.randomUUID())};
+      const requestID = previous?.requestID || window.crypto.randomUUID();
+      const attempt = previous || {
+        key, text, conversationID, editionID, requestID, document: documentScope,
+        payload: chatPayload(text, requestID, documentScope),
+      };
       pendingChatTurns.set(key, attempt);
       if (!retry || input.value.trim() === text) {
         input.value = '';
@@ -2215,11 +2443,7 @@
           savedConversationID = data.conversation_id;
         }
         pendingChatTurns.delete(key);
-        if (attempt.retained) {
-          const retained = document.getElementById('uncertainTexts');
-          retained.replaceChildren(...Array.from(retained.children).filter(item => item !== attempt.retained));
-          document.getElementById('uncertainQuestions').hidden = !retained.children.length;
-        }
+        clearRetainedQuestion(attempt);
       } catch (e) {
         rejected = Boolean(e.rejected);
         uncertain = !rejected;
@@ -2230,16 +2454,23 @@
             input.value = text;
             autoResize();
           }
-          if (!e.retry) pendingChatTurns.delete(key);
+          if (!e.retry) {
+            pendingChatTurns.delete(key);
+            if (attempt.document) clearRetainedQuestion(attempt);
+          }
+          if (['consultation_document_changed', 'consultation_document_unavailable'].includes(e.code)) {
+            consultationDraft.finish(attempt.conversationID, attempt.document, e.code);
+          }
           showStatus(reply);
         } else {
           const retained = document.getElementById('uncertainTexts');
           if (!attempt.retained || !Array.from(retained.children).includes(attempt.retained)) {
-            attempt.retained = document.createElement('p');
-            attempt.retained.textContent = text;
+            attempt.retained = attempt.document ? showPendingDocumentQuestion(attempt) : ticketText('p', text);
             retained.appendChild(attempt.retained);
           }
-          document.getElementById('uncertainQuestions').hidden = false;
+          const pending = document.getElementById('uncertainQuestions');
+          pending.hidden = false;
+          if (attempt.document) pending.open = true;
           clearCopyFeedback();
           reply = '发送结果不确定，服务可能仍在处理。你可以同步历史，或用原请求重试。';
         }
@@ -2258,6 +2489,9 @@
       if (savedConversationID && !conversationID && canUseSession()) {
         selectFirstConversation({id: savedConversationID});
         refreshConversationTickets();
+      }
+      if (!rejected && !uncertain && attempt.document) {
+        consultationDraft.finish(savedConversationID || attempt.conversationID, attempt.document);
       }
       if (!rejected) latestSupportQuestion = {question: text, messageID};
       if (messageID) addAnswerFeedback(body, {id: messageID}, text, suggest);
@@ -2290,6 +2524,15 @@
 
     function fillAndSend(t) {
       if (!canUseSession()) return;
+      if (consultationDraft.current()) {
+        if (!input.value.trim()) {
+          input.value = t;
+          autoResize();
+        }
+        input.focus();
+        showStatus('确认草稿内容后即可带上指定资料发送。');
+        return;
+      }
       input.value = t;
       handleSend();
     }

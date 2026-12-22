@@ -39,6 +39,20 @@ class ProductReply:
 
 
 @dataclass(frozen=True)
+class DocumentSelection:
+    id: str
+    revision: str
+    start_line: int = 0
+    end_line: int = 0
+
+
+class ConsultationDocumentError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
 class _PreviewEvidence:
     candidate: dict | None
     replaces: str | None
@@ -83,13 +97,34 @@ def _out_of_scope(db, question: str, selected) -> bool:
     )
 
 
-def _edition_corpus(db, edition_id: str) -> list[dict]:
-    docs = db.scalars(
-        select(KnowledgeDoc).join(knowledge_editions)
+def _edition_corpus(db, edition_id: str, source_id: str = "") -> list[dict]:
+    query = (select(KnowledgeDoc).join(knowledge_editions)
         .where(knowledge_editions.c.edition_id == edition_id, knowledge._active_document())
-        .order_by(KnowledgeDoc.id)
-    ).all()
+        .order_by(KnowledgeDoc.id))
+    if source_id:
+        query = query.where(KnowledgeDoc.id == source_id)
+    docs = db.scalars(query).all()
     return [doc.to_dict() for doc in docs]
+
+
+def _selected_document(db, edition_id: str, selection: DocumentSelection) -> list[dict]:
+    corpus = _edition_corpus(db, edition_id, selection.id)
+    if not corpus:
+        raise ConsultationDocumentError("consultation_document_unavailable")
+    doc = corpus[0]
+    title = doc["title"].encode("utf-8")
+    current = sha256(str(len(title)).encode("ascii") + b":" + title + doc["content"].encode("utf-8")).hexdigest()
+    if current != selection.revision:
+        raise ConsultationDocumentError("consultation_document_changed")
+    if selection.start_line or selection.end_line:
+        lines = doc["content"].replace("\r\n", "\n").split("\n")
+        if not 1 <= selection.start_line <= selection.end_line <= len(lines):
+            raise ConsultationDocumentError("consultation_document_changed")
+        section = "\n".join(lines[selection.start_line - 1:selection.end_line])
+        if not section.strip():
+            raise ConsultationDocumentError("consultation_document_changed")
+        corpus = [{**doc, "content": section, "keywords": []}]
+    return corpus
 
 
 def preview_upload(query: str, edition_id: str, request: IngestRequest) -> dict:
@@ -659,23 +694,30 @@ def _numbered_step(content: str, ordinal: int) -> str:
     return ""
 
 
-def answer(user_id: str, question: str, edition_id: str, conversation_id: str = "") -> ProductReply:
-    return _answer(user_id, question, edition_id, conversation_id)
+def answer(
+    user_id: str, question: str, edition_id: str, conversation_id: str = "", *, document: DocumentSelection | None = None,
+) -> ProductReply:
+    return _answer(user_id, question, edition_id, conversation_id, document=document)
 
 
 def _answer(
     user_id: str, question: str, edition_id: str, conversation_id: str, *, preview: _PreviewEvidence | None = None,
+    document: DocumentSelection | None = None,
 ) -> ProductReply:
     def stop(reason, message, handoff=False, *, authorized_edition=""):
         return ProductReply(message, [], handoff, [{"kind": "stopped", "reason": reason}], edition_id=authorized_edition)
 
     if user_id == "anonymous":
+        if document:
+            raise ConsultationDocumentError("consultation_document_unavailable")
         return stop("login_required", "请登录后查询已购产品。")
     with database.SessionLocal() as db:
         if preview:
             selected = _catalog_edition(db, edition_id)
         else:
             purchased = purchased_editions(db, user_id, time.time())
+            if document and (not edition_id or not any(item["id"] == edition_id for item in purchased)):
+                raise ConsultationDocumentError("consultation_document_unavailable")
             if not purchased:
                 return stop("no_entitlement", "当前账号没有处于服务期内的已授权产品。", True)
             if not edition_id and len(purchased) > 1:
@@ -684,6 +726,7 @@ def _answer(
         if selected is None or _out_of_scope(db, question, selected):
             return stop("outside_edition", "我只能回答服务期内、当前所选产品与版本的问题。请核对问题或切换已购产品。")
         authorized_edition = selected["id"]
+        scoped_document = _selected_document(db, authorized_edition, document) if document else None
         if _requests_handoff(question):
             return stop("handoff_requested", "可以提交人工工单，由客服继续处理。", True,
                         authorized_edition=authorized_edition)
@@ -691,7 +734,7 @@ def _answer(
         if needs_confirmation:
             return stop("confirm_error_code", "请告诉我当前屏幕出现的是哪个错误码，我会按这个报错查找解法。",
                         authorized_edition=authorized_edition)
-        follow_up = _match_follow_up(question)
+        follow_up = None if document else _match_follow_up(question)
         retry = follow_up is not None and follow_up["retry"] is not None
         requested_step = None
         context = None
@@ -709,7 +752,7 @@ def _answer(
                 if requested_step < 1:
                     return stop("first_documented_step", "上一条引用的是第 1 步。你可以问“这一步怎么做”，或描述你卡住的位置。",
                                 authorized_edition=authorized_edition)
-        corpus = _edition_corpus(db, authorized_edition)
+        corpus = scoped_document if scoped_document is not None else _edition_corpus(db, authorized_edition)
         if preview:
             corpus = preview.apply(corpus)
 
@@ -732,6 +775,10 @@ def _answer(
             alternative = section, excerpt
             hits, mode = [doc], "keyword"
     if not hits:
+        if document:
+            return stop("selected_document_no_evidence",
+                        "选定资料里没有找到可引用的内容。请补充具体功能、章节或错误码，也可以调整提问时指定的资料。",
+                        authorized_edition=authorized_edition)
         if requested_step:
             if follow_up and not follow_up["ordinal"]:
                 return stop("requested_step_not_found",
@@ -759,16 +806,25 @@ def _answer(
             section, excerpt = alternative or _relevant_passage(hit["content"], terms, code)
         evidence.append(register(hit, section, excerpt))
     blocks = [f"《{item['title']}》\n{item['content']}" for item in evidence]
-    if requested_step:
+    if document:
+        location = f"第 {document.start_line}–{document.end_line} 行" if document.start_line else "的相关内容"
+        intro = f"以下是选定资料《{hits[0]['title']}》{location}："
+    elif requested_step:
         intro = f"以下是 {selected['product']} · {selected['name']} 排查资料中的第{requested_step}步："
     elif retry:
         intro = f"以下是 {selected['product']} · {selected['name']} 尚未展示的排查资料："
     else:
         intro = f"以下是 {selected['product']} · {selected['name']} 的相关资料摘录："
-    stage = "contextual_scoped_retrieval" if context else "scoped_retrieval"
+    stage = "selected_document_retrieval" if document else "contextual_scoped_retrieval" if context else "scoped_retrieval"
 
     def sources():
         items = [{**source, "procedure_id": source_sections[source["id"]]} for source in citations.public_sources(registry)]
+        if document:
+            scope = {
+                "edition_id": authorized_edition, "revision": document.revision,
+                "start_line": document.start_line, "end_line": document.end_line,
+            }
+            return [{**source, "consultation": scope} for source in items]
         if requested_step:
             return [{**source, "step_number": requested_step} for source in items]
         return items
@@ -798,7 +854,7 @@ def _answer(
     generated = scoped_agent.generate(
         question, scope=f"{selected['product']} · {selected['name']}",
         original_question=context.question if context else "", instruction=instruction,
-        knowledge=evidence, registry=registry, search=None if requested_step or alternative else supplement,
+        knowledge=evidence, registry=registry, search=None if document or requested_step or alternative else supplement,
     )
     reply.trace.extend(generated.trace)
     reply.terminal, reply.model = generated.terminal, generated.model

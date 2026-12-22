@@ -78,6 +78,7 @@ func main() {
 	}
 	mux.HandleFunc("POST /public/api/chat/feedback", chat.handleFeedback)
 	mux.HandleFunc("POST /public/api/chat/handoff", chat.handleHandoff)
+	mux.HandleFunc("GET /public/api/chat/requests/{request_id}", chat.handleTurnStatus)
 	mux.HandleFunc("POST /public/api/chat", func(w http.ResponseWriter, r *http.Request) {
 		chat.respond(w, r, false)
 	})
@@ -92,6 +93,8 @@ func main() {
 	mux.HandleFunc("GET /public/api/sources/{source_id}", publicSource(conn))
 	mux.HandleFunc("GET /public/api/knowledge/items", publicKnowledgeItems(conn))
 	mux.HandleFunc("GET /public/api/knowledge/library", publicKnowledgeLibrary(conn))
+	mux.HandleFunc("GET /public/api/consultation/library", publicConsultationLibrary(conn))
+	mux.HandleFunc("GET /public/api/consultation/library/{source_id}", publicConsultationSource(conn))
 	mux.HandleFunc("GET /public/api/knowledge/settings", publicRetrievalSettings(conn))
 	mux.HandleFunc("PUT /public/api/knowledge/settings", publicRetrievalSettings(conn))
 	mux.HandleFunc("GET /public/api/knowledge/ingest/pending", publicPendingIngests(conn))
