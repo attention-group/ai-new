@@ -13,9 +13,10 @@ const json = (data, status=200) => ({ok:status>=200&&status<300,status,json:asyn
 class Element {
   constructor(tag='div') { this.tag=tag; this.children=[]; this.listeners={}; this.style={}; this.value=''; this.hidden=false; this.disabled=false; this.className=''; this.text=''; }
   appendChild(child) { this.children.push(child); return child; }
+  append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children=children; this.text=''; }
   set textContent(value) { this.text=value; this.children=[]; }
-  get textContent() { return this.text+this.children.map(x=>x.textContent).join(''); }
+  get textContent() { return this.text+this.children.map(x=>x.textContent ?? x).join(''); }
   set innerHTML(value) {
     this.replaceChildren();
     for (const match of value.matchAll(/<(?:div|button) class="([^"]+)"/g)) {
@@ -70,7 +71,9 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
     addEventListener(){}, createElement:tag=>new Element(tag), createTextNode:text=>Object.assign(new Element('#text'), {textContent:text}),
     querySelector:selector=>selector==='.chat-scroll'?chatScroll:new Element(), querySelectorAll:()=>[]};
   elements.sourceContent.ownerDocument=document;
-  const context=vm.createContext({console, navigator, AbortController, TextDecoder, URL, clearTimeout(){}, window:browser, document,
+  elements.consultLibrary.ownerDocument=document;
+  elements.consultSourceOutline.ownerDocument=document;
+  const context=vm.createContext({console, navigator, AbortController, TextDecoder, URL, URLSearchParams, clearTimeout(){}, window:browser, document,
     localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     AbortSignal:{timeout:budget=>{
       const signal={budget,throwIfAborted(){}};
@@ -94,7 +97,7 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
   });
   const scripts=[...html.matchAll(/<script(?: src="([^"]+)")?>([\s\S]*?)<\/script>/g)];
   assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),[
-    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js',
+    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js','/assets/consultation-library.js',
   ]);
   for (const [,src,inline] of scripts) {
     if (src === '/assets/chat-history-workspace.js') {
@@ -109,6 +112,41 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
 const reads = calls => calls.filter(x=>x.url.startsWith('/api/conversation?'));
 const contents = log => log.children.map(x=>x.querySelector('.bubble').textContent);
 const rows = Array.from({length:205},(_,i)=>({role:i%2?'assistant':'user',content:`saved-${i}`}));
+
+test('library changes version before a slow search response and preserves the original composer draft', async () => {
+  let oldResponse;
+  const {elements:e, calls} = page(url => {
+    if (url === '/api/my-products') return json({items:[
+      {product:'PostgreSQL',version:'18',edition_id:'p18',can_ask:true},
+      {product:'Redis',version:'8',edition_id:'r8',can_ask:true},
+    ]});
+    if (url.startsWith('/api/consultation/library?')) {
+      const params = new URLSearchParams(url.split('?')[1]);
+      const edition = params.get('edition_id');
+      if (edition === 'p18') return new Promise(resolve => { oldResponse = resolve; });
+      return json({edition_id:edition, items:[{id:'r-doc',title:'Redis 持久化',kind:'manual'}], total:1, offset:0});
+    }
+    return null;
+  });
+  const find = (node, id) => node.id === id ? node :
+    node.children.filter(child => typeof child !== 'string').map(child => find(child, id)).find(Boolean);
+  const input = id => find(e.consultLibrary, id);
+  await settle();
+  e.consultEdition.value = 'p18';
+  e.msgInput.value = '已写好的 PostgreSQL 问题';
+  await e.openConsultLibrary.emit('click');
+  assert.equal(typeof oldResponse, 'function');
+  input('libraryEdition').value = 'r8';
+  await input('libraryEdition').emit('change');
+  assert.match(input('libraryResults').textContent, /Redis 持久化/);
+  oldResponse(json({edition_id:'p18', items:[{id:'p-doc',title:'旧请求返回的 PostgreSQL 手册',kind:'manual'}], total:1, offset:0}));
+  await settle();
+  assert.doesNotMatch(input('libraryResults').textContent, /旧请求/);
+  await input('closeConsultLibrary').emit('click');
+  assert.equal(e.msgInput.value, '已写好的 PostgreSQL 问题');
+  assert.equal(e.consultEdition.value, 'p18');
+  assert.ok(calls.every(call => !['/api/chat', '/api/chat/stream'].includes(call.url)));
+});
 
 test('quick questions follow the authorized consultation product', async () => {
   const {elements:e,calls} = page(url => {

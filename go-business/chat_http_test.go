@@ -195,7 +195,7 @@ func TestPublicChatPersistsOnlyCompleteTurns(t *testing.T) {
 		t.Fatalf("request ID reused for changed text: %d %s", changed.Code, changed.Body)
 	}
 	ctx := t.Context()
-	active := newChatTurn("u1", "active", second.ID, "", "正在处理")
+	active := newChatTurn("u1", "active", second.ID, "", "正在处理", nil)
 	if _, err := chat.store.startTurn(ctx, &active, second.ID); err != nil {
 		t.Fatal(err)
 	}

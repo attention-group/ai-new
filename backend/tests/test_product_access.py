@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 
 import pytest
 from fastapi import FastAPI
@@ -89,6 +90,54 @@ def test_scoped_retrieval_falls_back_when_embedding_is_down(scoped_stack, monkey
     result = scoped_stack.post("/internal/agent/scoped/reply", json={"message": "导出失败", "user_id": "buyer"}).json()
     assert result["retrieval_mode"] == "keyword"
     assert [entry["id"] for entry in result["sources"]] == ["allowed"]
+
+
+@pytest.mark.parametrize("path", ["reply", "stream"])
+def test_selected_section_rechecks_scope_and_never_uses_neighboring_text(scoped_stack, path):
+    source = "## 第一个排查办法\nE407：检查选定目录写权限。\n## 第二个排查办法\nE999：检查管理员连接。\n"
+    chosen = {"id": "allowed", "start_line": 1, "end_line": 2}
+    with database.SessionLocal() as db, db.begin():
+        doc = db.get(KnowledgeDoc, "allowed")
+        doc.content = source
+        title = doc.title.encode()
+        chosen["revision"] = sha256(f"{len(title)}:".encode() + title + source.encode()).hexdigest()
+        db.add(KnowledgeDoc(id="different", title="其他导出手册", kind="manual", keywords=[],
+                            content="E407：同版本其他资料的排查。"))
+        db.flush()
+        db.execute(knowledge_editions.insert().values(knowledge_id="different", edition_id="a-pro"))
+    request = {"user_id": "buyer", "edition_id": "a-pro", "message": "导出当前报错 E407", "document": chosen}
+
+    def ask(**changes):
+        return scoped_stack.post(f"/internal/agent/scoped/document/{path}", json={**request, **changes})
+
+    def body(response):
+        assert response.status_code == 200, response.text
+        if path == "reply":
+            return response.json()
+        done = next(frame for frame in response.text.split("\n\n") if frame.startswith("event: done\n"))
+        return json.loads(done.split("\ndata: ", 1)[1])
+
+    result = body(ask())
+    assert [item["id"] for item in result["sources"]] == ["allowed"]
+    assert result["sources"][0]["consultation"] == {
+        "edition_id": "a-pro", "revision": chosen["revision"], "start_line": 1, "end_line": 2,
+    }
+    assert "检查选定目录写权限" in result["reply"]
+    assert "检查管理员连接" not in result["reply"] and "其他资料" not in result["reply"]
+    assert body(ask(message="导出当前报错 E999"))["sources"] == []
+    for changes, code in (
+        ({"edition_id": "a-basic"}, "consultation_document_unavailable"),
+        ({"document": {**chosen, "id": "unmapped"}}, "consultation_document_unavailable"),
+        ({"document": {**chosen, "revision": "a" * 64}}, "consultation_document_changed"),
+        ({"document": {**chosen, "end_line": 99}}, "consultation_document_changed"),
+    ):
+        response = ask(**changes)
+        assert response.status_code == 409
+        assert response.json() == {"detail": {"code": code}}
+    with database.SessionLocal() as db, db.begin():
+        db.get(KnowledgeDoc, "allowed").content += "核对后的新说明"
+    response = ask()
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "consultation_document_changed"
 
 
 def _ask_scoped(client, path, message, *, user="buyer", edition="", conversation=""):

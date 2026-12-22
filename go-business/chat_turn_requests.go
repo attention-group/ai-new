@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strconv"
 	"time"
 
 	"aibusiness/internal/db"
@@ -24,12 +26,16 @@ type chatTurn struct {
 	keepResponse                      bool
 }
 
-func newChatTurn(userID, requestID, selected, edition, message string) chatTurn {
+func newChatTurn(userID, requestID, selected, edition, message string, document *consultationDocument) chatTurn {
 	keepResponse := requestID != ""
 	if !keepResponse {
 		requestID = chatRecordID()
 	}
-	data, _ := json.Marshal([]string{selected, edition, message})
+	fields := []string{selected, edition, message}
+	if document != nil {
+		fields = append(fields, document.ID, document.Revision, strconv.Itoa(document.Start), strconv.Itoa(document.End))
+	}
+	data, _ := json.Marshal(fields)
 	hash := sha256.Sum256(data)
 	return chatTurn{userID: userID, requestID: requestID, fingerprint: hex.EncodeToString(hash[:]),
 		owner: chatRecordID(), keepResponse: keepResponse}
@@ -102,6 +108,47 @@ func (s chatStore) releaseTurn(ctx context.Context, turn chatTurn) {
 	// Completion and its replay body are committed together. Failed attempts may be safely retried.
 	_, _ = s.write.ExecContext(ctx, `DELETE FROM chat_turn_requests
 		WHERE user_id = ? AND request_id = ? AND owner = ? AND response IS NULL`, turn.userID, turn.requestID, turn.owner)
+}
+
+func (c publicChat) handleTurnStatus(w http.ResponseWriter, r *http.Request) {
+	userID := c.historyUser(w, r)
+	if userID == "" {
+		return
+	}
+	requestID := r.PathValue("request_id")
+	if !chatRequestIDPattern.MatchString(requestID) {
+		chatFailure(w, http.StatusUnprocessableEntity, "请求 ID 不合法", nil)
+		return
+	}
+	var conversationID string
+	var leaseUntil float64
+	var replay []byte
+	err := c.store.read.QueryRowContext(r.Context(), `
+		SELECT t.conversation_id, t.lease_until, t.response
+		FROM chat_turn_requests t JOIN conversations c ON c.id = t.conversation_id
+		WHERE t.user_id = ? AND c.user_id = ? AND t.request_id = ?`, userID, userID, requestID).
+		Scan(&conversationID, &leaseUntil, &replay)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		writeJSON(w, http.StatusOK, map[string]string{"state": "unconfirmed"})
+	case err != nil:
+		chatFailure(w, http.StatusInternalServerError, "读取提问结果失败", err)
+	case replay != nil:
+		var result struct {
+			MessageID string `json:"message_id"`
+		}
+		if err := json.Unmarshal(replay, &result); err != nil || result.MessageID == "" {
+			chatFailure(w, http.StatusInternalServerError, "读取已保存回答失败", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"state": "saved", "conversation_id": conversationID, "message_id": result.MessageID,
+		})
+	case leaseUntil > chatNow():
+		writeJSON(w, http.StatusOK, map[string]string{"state": "running"})
+	default:
+		writeJSON(w, http.StatusOK, map[string]string{"state": "unconfirmed"})
+	}
 }
 
 func (turn chatTurn) complete(ctx context.Context, tx *sql.Tx, payload map[string]any) error {

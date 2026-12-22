@@ -170,6 +170,8 @@ func registerRoutes(mux *http.ServeMux) {
 		"GET /api/conversation/saved/{message_id}", "PUT /api/conversation/saved/{message_id}", "DELETE /api/conversation/saved/{message_id}",
 		"POST /api/chat", "POST /api/chat/stream", "POST /api/chat/feedback", "POST /api/chat/handoff", "GET /api/conversation", "GET /api/conversations", "POST /api/conversations",
 		"GET /api/admin/agent-executions", "GET /api/sources/{source_id}", "GET /api/knowledge/items", "GET /api/knowledge/library",
+		"GET /api/consultation/library", "GET /api/consultation/library/{source_id}",
+		"GET /api/chat/requests/{request_id}",
 		"GET /api/knowledge/ingest/pending", "GET /api/knowledge/settings", "PUT /api/knowledge/settings",
 		"GET /api/my-products", "GET /api/order", "GET /api/order/list", "GET /api/order/scope",
 		"GET /api/order/feature-scope", "GET /api/order/renewal",
