@@ -1,6 +1,6 @@
 from enum import Enum
 
-from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Integer, String, Table, Text
+from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Integer, String, Table, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.database import Base, DB_TIMESTAMP
@@ -305,6 +305,25 @@ class TicketNumberCounter(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     last_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class TicketAssignmentEvent(Base):
+    __tablename__ = "ticket_assignment_events"
+    __table_args__ = (UniqueConstraint("ticket_id", "request_id", name="uq_ticket_assignment_request"),)
+
+    ticket_id: Mapped[str] = mapped_column(ForeignKey("tickets.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(24))
+    actor_id: Mapped[str] = mapped_column(String(255))
+    actor_name: Mapped[str] = mapped_column(String(32))
+    requested_target_id: Mapped[str] = mapped_column(String(255))
+    owner_id: Mapped[str] = mapped_column(String(255))
+    owner_name: Mapped[str] = mapped_column(String(32))
+    target_id: Mapped[str] = mapped_column(String(255))
+    target_name: Mapped[str] = mapped_column(String(32))
+    note: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[float] = mapped_column(DB_TIMESTAMP)
 
 
 class TicketStatusLog(Base):

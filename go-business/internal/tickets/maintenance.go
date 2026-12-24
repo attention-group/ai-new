@@ -3,7 +3,9 @@ package tickets
 import (
 	"aibusiness/internal/db"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 )
@@ -72,7 +74,20 @@ func appendReply(ctx context.Context, tx *sql.Tx, ticket *Ticket, reply map[stri
 	return err
 }
 
+type StaffReplyGuard struct {
+	ActorID, RequestID string
+	Revision           *int
+}
+
 func (w *Writer) Reply(ctx context.Context, id, replier, content string) (map[string]any, error) {
+	return w.reply(ctx, id, replier, content, nil)
+}
+
+func (w *Writer) ReplyForAssignment(ctx context.Context, id, replier, content string, guard StaffReplyGuard) (map[string]any, error) {
+	return w.reply(ctx, id, replier, content, &guard)
+}
+
+func (w *Writer) reply(ctx context.Context, id, replier, content string, guard *StaffReplyGuard) (map[string]any, error) {
 	tx, err := db.BeginWrite(ctx, w.db)
 	if err != nil {
 		return nil, err
@@ -86,6 +101,26 @@ func (w *Writer) Reply(ctx context.Context, id, replier, content string) (map[st
 		return nil, err
 	}
 	reply := map[string]any{"replier": replier, "content": content, "at": nowSeconds(), "source": "human"}
+	if guard != nil {
+		if guard.RequestID != "" {
+			token := sha256.Sum256([]byte(guard.ActorID + "\x00" + guard.RequestID))
+			requestID := hex.EncodeToString(token[:])
+			for _, raw := range ticket.Replies {
+				previous, valid := raw.(map[string]any)
+				if !valid || previous["source"] != "human" || previous["request_id"] != requestID {
+					continue
+				}
+				if previous["content"] != content {
+					return nil, ErrAssignmentReplay
+				}
+				return ticket.payload(), nil
+			}
+			reply["request_id"] = requestID
+		}
+		if err := assignmentReplyPermission(ctx, tx, id, guard.ActorID, guard.Revision); err != nil {
+			return nil, err
+		}
+	}
 	if ticket.Status == string(StatusInProgress) {
 		if err := appendReply(ctx, tx, ticket, reply); err != nil {
 			return nil, err

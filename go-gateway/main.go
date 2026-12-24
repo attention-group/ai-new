@@ -176,6 +176,7 @@ func registerRoutes(mux *http.ServeMux) {
 		"GET /api/order/admin", "GET /api/order/admin/{order_id}", "POST /api/order/expire",
 		"GET /api/tickets", "POST /api/tickets", "GET /api/tickets/stats", "GET /api/tickets/pending",
 		"GET /api/tickets/{ticket_id}", "GET /api/tickets/{ticket_id}/transfer-decision",
+		"GET /api/tickets/{ticket_id}/assignment", "PUT /api/tickets/{ticket_id}/assignment", "GET /api/tickets/assignment-staff",
 		"POST /api/tickets/confirm", "POST /api/tickets/cancel", "POST /api/tickets/status",
 		"POST /api/tickets/reply", "POST /api/tickets/expire", "POST /api/tickets/transfer",
 		"POST /api/tickets/{ticket_id}/messages",

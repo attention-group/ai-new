@@ -16,7 +16,7 @@ from backend.models.user import RefreshToken, RevokedToken
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD_REVISION = "d1178ec7c657"
-HEAD_REVISION = "1c2f5a8b90de"
+HEAD_REVISION = "e1a4c810a623"
 
 
 QUERY_INDEXES = {
@@ -317,12 +317,37 @@ def test_incompatible_schema_is_rejected_without_creating_business_tables(migrat
 def test_baseline_downgrade_is_refused_without_losing_data_or_version(migration_env):
     config, connection = migration_env
     _legacy_schema(connection)
-    command.upgrade(config, "head")
+    guarded_revision = "1c2f5a8b90de"
+    command.upgrade(config, guarded_revision)
     with pytest.raises(RuntimeError, match="不支持.*回退"):
         command.downgrade(config, "base")
-    assert _version(connection) == HEAD_REVISION
+    assert _version(connection) == guarded_revision
     assert connection.scalar(sa.text("SELECT COUNT(*) FROM tickets")) == 1
     assert sa.inspect(connection).has_table("chat_turn_requests")
+
+
+def test_staff_assignment_migration_preserves_existing_ticket_and_protects_handoff_history(migration_env):
+    config, connection = migration_env
+    previous = "d63680ea814d"
+    command.upgrade(config, previous)
+    ticket = sa.Table("tickets", sa.MetaData(), autoload_with=connection)
+    connection.execute(ticket.insert().values(id="legacy", dedup_key="legacy-key", user_id="customer", user_name="Customer",
+                                              description="Export error", tried_steps="", evidence="", status="open", created_at=1,
+                                              replies=[]))
+    connection.commit()
+    command.upgrade(config, "head")
+    assert _version(connection) == HEAD_REVISION
+    assert connection.scalar(sa.select(ticket.c.description)) == "Export error"
+    events = sa.Table("ticket_assignment_events", sa.MetaData(), autoload_with=connection)
+    connection.execute(events.insert().values(ticket_id="legacy", revision=1, request_id="claim", action="claim",
+                                               actor_id="staff", actor_name="Staff", requested_target_id="",
+                                               owner_id="staff", owner_name="Staff", target_id="", target_name="",
+                                               note="", created_at=2))
+    connection.commit()
+    with pytest.raises(RuntimeError, match="ticket assignment history exists"):
+        command.downgrade(config, previous)
+    assert _version(connection) == HEAD_REVISION
+    assert connection.scalar(sa.select(events.c.owner_id)) == "staff"
 
 
 def test_injected_connection_has_priority_and_remains_open(migration_env, monkeypatch):

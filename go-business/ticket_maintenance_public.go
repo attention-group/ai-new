@@ -90,9 +90,21 @@ func publicTicketReply(conn *sql.DB) http.HandlerFunc {
 			writeTicketInputError(w, "工单号或回复内容不合法")
 			return
 		}
-		result, err := ticketWriter.Reply(r.Context(), id, user.Name, strings.TrimSpace(content))
+		guard := tickets.StaffReplyGuard{ActorID: user.ID}
+		if raw, exists := fields["assignment_revision"]; exists {
+			requestID, valid := ticketString(fields["request_id"])
+			if json.Unmarshal(raw, &guard.Revision) != nil || guard.Revision == nil || *guard.Revision < 0 ||
+				!valid || !chatRequestIDPattern.MatchString(requestID) {
+				writeTicketInputError(w, "回复请求版本不合法")
+				return
+			}
+			guard.RequestID = requestID
+		}
+		result, err := ticketWriter.ReplyForAssignment(r.Context(), id, user.Name, strings.TrimSpace(content), guard)
 		if err != nil {
-			writeTicketResult(w, id, nil, err)
+			if !writeAssignmentError(w, err) {
+				writeTicketResult(w, id, nil, err)
+			}
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ticket": result})
