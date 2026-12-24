@@ -24,6 +24,20 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 		if user.IsAdmin {
 			filter.UserID = ""
 		}
+		if q.Has("assignment") {
+			if !user.IsAdmin {
+				writeSessionError(w, 403, "TICKET_QUEUE_FORBIDDEN", "仅客服可以查看负责人队列")
+				return
+			}
+			filter.AssignmentScope = q.Get("assignment")
+			switch filter.AssignmentScope {
+			case "all", "mine", "available", "incoming":
+				filter.AssignmentViewer = user.ID
+			default:
+				writeTicketInputError(w, "负责人筛选条件不合法")
+				return
+			}
+		}
 		if q.Has("awaiting_reply") {
 			if !user.IsAdmin {
 				writeSessionError(w, 403, "TICKET_QUEUE_FORBIDDEN", "仅客服可以查看待回复队列")
@@ -127,6 +141,7 @@ func publicTicketList(conn *sql.DB) http.HandlerFunc {
 			"tickets": items, "total": total, "page": filter.Page, "page_size": filter.Size,
 			"pages": pages, "has_more": filter.Page < pages, "order": filter.Direction,
 			"statuses": filter.Statuses, "keyword": effectiveKeyword, "message": message,
+			"assignment": filter.AssignmentScope,
 		})
 	}
 }

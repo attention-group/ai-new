@@ -63,7 +63,17 @@ func publicTicketWrite(conn *sql.DB, operation string) http.HandlerFunc {
 			result, err = ticketWriter.CancelForOwner(r.Context(), ticketID, reason, user.Name, ownerID)
 		case "status":
 			status, _ := ticketString(fields["status"])
-			result, err = ticketWriter.UpdateStatus(r.Context(), ticketID, status)
+			if raw, exists := fields["assignment_revision"]; exists {
+				var revision *int
+				if json.Unmarshal(raw, &revision) != nil || revision == nil || *revision < 0 {
+					writeTicketInputError(w, "工单负责人版本不合法")
+					return
+				}
+				result, err = ticketWriter.UpdateAssignedStatus(r.Context(), ticketID, status,
+					tickets.AssignmentPerson{ID: user.ID, Name: user.Name}, *revision)
+			} else {
+				result, err = ticketWriter.UpdateStatus(r.Context(), ticketID, status)
+			}
 		}
 		var ownership *tickets.OwnershipError
 		if errors.As(err, &ownership) {
@@ -74,7 +84,9 @@ func publicTicketWrite(conn *sql.DB, operation string) http.HandlerFunc {
 			return
 		}
 		if err != nil {
-			writeTicketResult(w, ticketID, nil, err)
+			if !writeAssignmentError(w, err) {
+				writeTicketResult(w, ticketID, nil, err)
+			}
 			return
 		}
 		response := map[string]any{"ticket": result}

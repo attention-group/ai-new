@@ -8,11 +8,12 @@ import (
 )
 
 type ListFilter struct {
-	ConversationID                 string
-	UserID, Keyword, Direction     string
-	Statuses                       []string
-	Page, Size                     int
-	IncludeHandoffs, AwaitingReply bool
+	ConversationID                    string
+	UserID, Keyword, Direction        string
+	Statuses                          []string
+	Page, Size                        int
+	IncludeHandoffs, AwaitingReply    bool
+	AssignmentViewer, AssignmentScope string
 }
 
 func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]any, int, error) {
@@ -37,6 +38,7 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 		keyword := "%" + strings.NewReplacer("/", "//", "%", "/%", "_", "/_").Replace(filter.Keyword) + "%"
 		args = append(args, keyword, keyword, keyword)
 	}
+	where, args = assignmentQueueScope(filter, where, args)
 	result := []map[string]any{}
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -107,6 +109,11 @@ func (r *Repository) Page(ctx context.Context, filter ListFilter) ([]map[string]
 	}
 	if filter.IncludeHandoffs && filter.ConversationID != "" && len(result) > 0 {
 		if err := addHandoffMessages(ctx, tx, filter.ConversationID, result); err != nil {
+			return nil, 0, err
+		}
+	}
+	if filter.AssignmentViewer != "" && len(result) > 0 {
+		if err := addAssignmentCards(ctx, tx, result); err != nil {
 			return nil, 0, err
 		}
 	}
