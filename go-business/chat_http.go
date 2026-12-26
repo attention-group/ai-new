@@ -191,6 +191,10 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 			return
 		}
 	}
+	c.respondToTurn(w, r, stream, userID, requestID, selected, edition, message, false)
+}
+
+func (c publicChat) respondToTurn(w http.ResponseWriter, r *http.Request, stream bool, userID, requestID, selected, edition, message string, independent bool) {
 	turn := newChatTurn(userID, requestID, selected, edition, message)
 	replay, err := c.store.startTurn(r.Context(), &turn, selected)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -230,7 +234,11 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 	}
 	defer c.store.releaseTurn(r.Context(), turn)
 	id := turn.conversationID
-	payload, err := json.Marshal(map[string]any{"user_id": userID, "message": message, "edition_id": edition, "conversation_id": id})
+	contextID := id
+	if independent {
+		contextID = ""
+	}
+	payload, err := json.Marshal(map[string]any{"user_id": userID, "message": message, "edition_id": edition, "conversation_id": contextID})
 	if err != nil {
 		chatFailure(w, http.StatusInternalServerError, "编码 Agent 请求失败", err)
 		return
@@ -283,6 +291,11 @@ func (c publicChat) respond(w http.ResponseWriter, r *http.Request, stream bool)
 	if err := json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(&result); err != nil || result.Reply == nil {
 		c.recordFailure(userID, id, action, "invalid_response", started)
 		chatFailure(w, http.StatusBadGateway, "Agent 响应无效", err)
+		return
+	}
+	if independent && result.EditionID != "" && result.EditionID != edition {
+		c.recordFailure(userID, id, action, "edition_mismatch", started)
+		chatFailure(w, http.StatusBadGateway, "回答适用版本与对照版本不一致", nil)
 		return
 	}
 	reply := map[string]any{"reply": *result.Reply, "suggest_ticket": result.Suggest, "sources": result.Sources,

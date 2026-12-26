@@ -36,6 +36,25 @@ class ChatTurnRequest(Base):
     response: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
 
+class ChatEditionComparison(Base):
+    __tablename__ = "chat_edition_comparisons"
+    __table_args__ = (Index("ix_chat_edition_comparisons_recent", "user_id", "created_at", "id"),)
+
+    user_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    question: Mapped[str] = mapped_column(Text)
+    product: Mapped[str] = mapped_column(String(100))
+    left_edition: Mapped[str] = mapped_column(String(64))
+    right_edition: Mapped[str] = mapped_column(String(64))
+    left_label: Mapped[str] = mapped_column(String(100))
+    right_label: Mapped[str] = mapped_column(String(100))
+    left_request: Mapped[str] = mapped_column(String(32))
+    right_request: Mapped[str] = mapped_column(String(32))
+    left_conversation: Mapped[str | None] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    right_conversation: Mapped[str | None] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    created_at: Mapped[float] = mapped_column(DB_TIMESTAMP)
+
+
 class ConversationCreationLock(Base):
     __tablename__ = "conversation_creation_locks"
 
