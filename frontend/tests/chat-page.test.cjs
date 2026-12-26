@@ -94,10 +94,12 @@ function page(handler=()=>null, rows=[{role:'user',content:'saved'}]) {
   });
   const scripts=[...html.matchAll(/<script(?: src="([^"]+)")?>([\s\S]*?)<\/script>/g)];
   assert.deepEqual(scripts.filter(x=>x[1]).map(x=>x[1]),[
-    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js',
+    '/assets/chat-recovery.js','/assets/knowledge-links.js','/assets/chat-history-workspace.js','/assets/edition-comparison.js',
   ]);
   for (const [,src,inline] of scripts) {
-    if (src === '/assets/chat-history-workspace.js') {
+    if (src === '/assets/edition-comparison.js') {
+      context.createEditionComparison = () => ({open(){}, close(){}});
+    } else if (src === '/assets/chat-history-workspace.js') {
       context.createChatHistoryWorkspace = () => ({open(){},openAt(_,anchor){historyOpens.push(anchor);},close(){}});
     } else {
       vm.runInContext(src?fs.readFileSync(path.join(root,src.replace('/assets/','')),'utf8'):inline,context,{filename:src||'index-inline.js'});

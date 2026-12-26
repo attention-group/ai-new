@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>AI 客服与工单助手</title>
   <link rel="stylesheet" href="/assets/knowledge-reader.css" />
+  <link rel="stylesheet" href="/assets/edition-comparison.css" />
   <style>
     :root {
       --bg: #f3f5f9;
@@ -508,6 +509,7 @@
           <div class="chat-actions">
             <span id="connectionStatus" role="status" aria-live="polite">正在同步历史…</span>
             <button class="ticket-control" id="syncHistory" type="button">同步历史</button>
+            <button class="ticket-control" id="openEditionComparison" type="button" aria-haspopup="dialog" aria-controls="editionComparison">版本对照</button>
             <button class="ticket-control" id="openHandoff" type="button" aria-controls="handoffPanel" aria-expanded="false">转人工</button>
             <button class="ticket-control" id="conversationTickets" type="button" hidden>本会话工单</button>
             <button class="ticket-control" id="cancelHistory" type="button" hidden>取消同步</button>
@@ -564,6 +566,7 @@
   </div>
 
   <dialog class="ticket-drawer history-workspace" id="historyWorkspace"></dialog>
+  <dialog class="ticket-drawer history-workspace" id="editionComparison"></dialog>
 
   <dialog class="ticket-drawer" id="ticketDrawer" aria-labelledby="ticketDrawerTitle">
     <header class="drawer-head">
@@ -625,6 +628,7 @@
   <script src="/assets/chat-recovery.js"></script>
   <script src="/assets/knowledge-links.js"></script>
   <script src="/assets/chat-history-workspace.js"></script>
+  <script src="/assets/edition-comparison.js"></script>
   <script>
     // ---- 登录守卫 ----
     const token = localStorage.getItem('token');
@@ -739,7 +743,13 @@
           conversation_id: answerConversationID || conversationID, message_id: message.id,
         });
       });
-      actions.replaceChildren(helpful, unhelpful, handoff, saveHistory);
+      const compareAnswer = supportButton('用同一问题对照版本', 'answer-compare');
+      compareAnswer.setAttribute('aria-haspopup', 'dialog');
+      compareAnswer.disabled = !canOpenHistoryWorkspace() || !question;
+      compareAnswer.addEventListener('click', () => {
+        if (canOpenHistoryWorkspace() && question) editionComparison.open(compareAnswer, question, message.edition_id);
+      });
+      actions.replaceChildren(helpful, unhelpful, handoff, saveHistory, compareAnswer);
 
       const details = document.createElement('div');
       details.className = 'rating-details';
@@ -1524,8 +1534,12 @@
       openHandoffButton.disabled = recovery.sending || loginRequired || creatingConversation || loadingConversations;
       if (activeHandoff) confirmHandoff.disabled = openHandoffButton.disabled || activeHandoff.sending;
       openHistoryWorkspaceButton.disabled = !canOpenHistoryWorkspace();
+      openComparisonButton.disabled = !canOpenHistoryWorkspace();
       for (const button of log.querySelectorAll('.answer-save-history')) {
         button.disabled = openHistoryWorkspaceButton.disabled;
+      }
+      for (const button of log.querySelectorAll('.answer-compare')) {
+        button.disabled = openComparisonButton.disabled;
       }
       syncBtn.disabled = busy || loginRequired;
       document.getElementById('cancelHistory').hidden = !recovery.syncing;
@@ -1535,6 +1549,7 @@
       if (loginRequired) return;
       loginRequired = true;
       historyWorkspace.close();
+      editionComparison.close();
       sendTicketMessage.disabled = ticketMessage.disabled = true;
       if (activeTicket) {
         ticketMessageStatus.textContent = ticketDrafts.get(activeTicket.id)?.value.trim()
@@ -2021,6 +2036,55 @@
     });
     const openHistoryWorkspaceButton = document.getElementById('openHistoryWorkspace');
     const isHistorySessionActive = () => canUseSession() && localStorage.getItem('token') === token;
+    const openComparisonButton = document.getElementById('openEditionComparison');
+    const editionComparison = createEditionComparison({
+      dialog: document.getElementById('editionComparison'),
+      request: async (path, options) => {
+        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+        const data = await sessionRequestJSON(path, options);
+        if (!isHistorySessionActive()) throw new Error('登录已变更，请重新登录。');
+        return data;
+      },
+      currentEdition: () => consultEdition.value,
+      readDraft: () => input.value,
+      isActive: isHistorySessionActive,
+      canNavigate: canOpenHistoryWorkspace,
+      openSource: showSource,
+      newID: () => Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, '0')).join(''),
+      openTurn: (pair, lane) => {
+        if (!canOpenHistoryWorkspace()) return '请先完成当前会话的操作。';
+        const draft = lane.conversation === conversationID
+          ? {input: input.value, editionID: consultEdition.value} : conversationDrafts.get(lane.conversation);
+        const unboundDraft = !conversationID && input.value.trim() ? input.value : '';
+        if (!conversationID && recovery.uncertain) return '当前问题仍待核对，请先同步历史。';
+        if (unboundDraft && draft?.input?.trim()) return '原输入框和目标会话都保留着草稿。请先处理原草稿。';
+        if (unboundDraft && !window.confirm('把尚未绑定会话的输入框草稿带到「' + lane.label + '」继续编辑？')) {
+          return '已保留当前草稿。';
+        }
+        if (draft?.input?.trim() && draft.editionID && draft.editionID !== lane.edition) {
+          return '目标会话里有其他版本的草稿。请先处理该草稿后再继续追问。';
+        }
+        openHistoryMessage(lane.conversation, lane.answer.message_id, '【' + lane.label + '】' + pair.question.slice(0, 40));
+        if (conversationID !== lane.conversation) return '会话切换失败，请稍后重试。';
+        if (unboundDraft) {
+          input.value = unboundDraft;
+          autoResize();
+        }
+        if (consultationProducts.has(lane.edition)) {
+          restoreConsultEdition(lane.edition);
+        } else {
+          consultEdition.value = '';
+          updateProductQuestions();
+          showStatus('已打开原回答。请先核对该版本的服务期。');
+        }
+        fetchConversations().catch(() => showStatus('已打开回答，会话列表可稍后重新读取。'));
+        return '';
+      },
+    });
+    openComparisonButton.addEventListener('click', () => {
+      if (canOpenHistoryWorkspace()) editionComparison.open(openComparisonButton);
+    });
     const historyWorkspace = createChatHistoryWorkspace({
       dialog: document.getElementById('historyWorkspace'),
       request: async (path, options) => {
@@ -2043,6 +2107,7 @@
     window.addEventListener('pagehide', () => {
       pageActive = false;
       historyWorkspace.close();
+      editionComparison.close();
       clearTimeout(ticketPoll);
       recovery.cancelSync();
     });
@@ -2143,7 +2208,7 @@
             if (typeof payload.reply === 'string') reply = payload.reply;
             if (!reply) throw new Error('stream empty');
             return {reply, sources, trace: payload.trace || [], suggest: Boolean(payload.suggest_ticket),
-              messageID: payload.message_id, savedConversationID: payload.conversation_id};
+              messageID: payload.message_id, savedConversationID: payload.conversation_id, editionID: payload.edition_id};
           } else if (event === 'error') {
             throw new Error(payload.message || 'stream error');
           }
@@ -2189,6 +2254,7 @@
       let rejected = false;
       let messageID;
       let savedConversationID;
+      let answerEditionID;
       try {
         // 只有明确不支持流式时才走普通接口。断线后的保存状态需要通过历史确认。
         const streamed = await supportsStream() ? await streamChat(attempt.payload, typing) : null;
@@ -2200,6 +2266,7 @@
           trace = streamed.trace;
           messageID = streamed.messageID;
           savedConversationID = streamed.savedConversationID;
+          answerEditionID = streamed.editionID;
         } else {
           const res = await fetch('/api/chat', { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: attempt.payload });
           if (res.status === 401) requireRelogin('登录已失效，请重新登录。');
@@ -2213,6 +2280,7 @@
           trace = data.trace || [];
           messageID = data.message_id;
           savedConversationID = data.conversation_id;
+          answerEditionID = data.edition_id;
         }
         pendingChatTurns.delete(key);
         if (attempt.retained) {
@@ -2260,7 +2328,7 @@
         refreshConversationTickets();
       }
       if (!rejected) latestSupportQuestion = {question: text, messageID};
-      if (messageID) addAnswerFeedback(body, {id: messageID}, text, suggest);
+      if (messageID) addAnswerFeedback(body, {id: messageID, edition_id: answerEditionID}, text, suggest);
 
       if (suggest && !messageID) {
         if (!conversationID && !uncertain) {

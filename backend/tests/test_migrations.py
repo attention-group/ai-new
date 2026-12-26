@@ -16,7 +16,7 @@ from backend.models.user import RefreshToken, RevokedToken
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD_REVISION = "d1178ec7c657"
-HEAD_REVISION = "1c2f5a8b90de"
+HEAD_REVISION = "be26e24fc172"
 
 
 QUERY_INDEXES = {
@@ -317,12 +317,36 @@ def test_incompatible_schema_is_rejected_without_creating_business_tables(migrat
 def test_baseline_downgrade_is_refused_without_losing_data_or_version(migration_env):
     config, connection = migration_env
     _legacy_schema(connection)
-    command.upgrade(config, "head")
+    guarded_revision = "1c2f5a8b90de"
+    command.upgrade(config, guarded_revision)
     with pytest.raises(RuntimeError, match="不支持.*回退"):
         command.downgrade(config, "base")
-    assert _version(connection) == HEAD_REVISION
+    assert _version(connection) == guarded_revision
     assert connection.scalar(sa.text("SELECT COUNT(*) FROM tickets")) == 1
     assert sa.inspect(connection).has_table("chat_turn_requests")
+
+
+def test_edition_comparisons_preserve_lane_identity_and_original_request_on_upgrade(migration_env):
+    config, connection = migration_env
+    previous = "d63680ea814d"
+    command.upgrade(config, previous)
+    connection.exec_driver_sql(
+        "INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('existing', 'customer', 'old', 1, 1)"
+    )
+    connection.commit()
+    command.upgrade(config, "head")
+    assert _version(connection) == HEAD_REVISION
+    pairs = sa.Table("chat_edition_comparisons", sa.MetaData(), autoload_with=connection)
+    connection.execute(pairs.insert().values(
+        user_id="customer", id="a" * 32, product="Demo", question="Question", created_at=2,
+        left_edition="basic", right_edition="pro", left_label="Basic", right_label="Pro",
+        left_request="b" * 32, right_request="c" * 32, left_conversation="existing",
+    ))
+    connection.commit()
+    with pytest.raises(RuntimeError, match="saved edition comparisons exist"):
+        command.downgrade(config, previous)
+    assert _version(connection) == HEAD_REVISION
+    assert connection.execute(sa.select(pairs.c.left_conversation, pairs.c.right_request)).one() == ("existing", "c" * 32)
 
 
 def test_injected_connection_has_priority_and_remains_open(migration_env, monkeypatch):

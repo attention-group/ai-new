@@ -1,0 +1,31 @@
+#editionComparison[open] { width: min(970px, 100%); grid-template-rows: auto minmax(0,1fr); }
+#editionComparison [hidden] { display: none; }
+.comparison-heading { font-size: 18px; }
+.comparison-scroll { overflow-wrap: anywhere; }
+.comparison-scroll .ticket-control { max-width: 100%; white-space: normal; height: auto; }
+.comparison-scroll button[aria-pressed=true] { background: #e4f4ed; color: #145d53; border-color: #398671; }
+.comparison-form, .comparison-evidence, .comparison-differences, .comparison-output { display: grid; gap: 14px; }
+.comparison-field { display: grid; gap: 5px; min-width: 0; font-size: 14px; }
+.comparison-versions, .comparison-columns { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
+.comparison-field select, .comparison-field textarea { width: 100%; min-width: 0; font: inherit; }
+.comparison-field textarea { resize: vertical; min-height: 105px; }
+.comparison-status { margin: 10px 0; }
+.comparison-form > button { justify-self: start; }
+.comparison-question, .comparison-copy { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.comparison-question { margin: 0; padding: 12px; border-left: 3px solid var(--primary); background: #eaf6f1; }
+.compare-lane, .comparison-evidence section, .comparison-common {
+  display: flex; flex-direction: column; min-width: 0; gap: 10px;
+  padding: 13px; border-radius: 12px; border: 1px solid var(--border); background: white;
+}
+.compare-lane h3, .comparison-output h3, .comparison-output h4 { margin: 0; font-size: 15px; }
+.compare-lane > button { align-self: start; }
+.comparison-copy { font-size: 14px; flex: 1; }
+.comparison-common summary { cursor: pointer; color: var(--muted); }
+.comparison-tools { position: sticky; top: 0; z-index: 1; padding: 6px 0; background: #fbfdfa; }
+@media (max-width: 660px) {
+  .comparison-columns { grid-template-columns: minmax(0,1fr); }
+  .comparison-scroll select, .comparison-scroll textarea { font-size: 16px; }
+  .comparison-scroll button { min-height: 40px; }
+  .comparison-tools { position: static; }
+  .comparison-versions { gap: 7px; }
+}
